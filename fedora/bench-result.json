@@ -1,0 +1,39 @@
+{
+  "scope": "Fedora synthetic 256 warm-OS-cache HTML files, explicit static metadata; no GTK render/network; one in-process operation per sample",
+  "python_0.2_parse": {
+    "p50_ms": 2.0694,
+    "p95_ms": 2.4634,
+    "p99_ms": 2.6355,
+    "n": 256
+  },
+  "rust_0.2_abi_parse": {
+    "p50_ms": 0.0382,
+    "p95_ms": 0.0438,
+    "p99_ms": 0.0533,
+    "n": 256
+  },
+  "cold_python_0.2_cache": {
+    "p50_ms": 2.1671,
+    "p95_ms": 3.0859,
+    "p99_ms": 3.9289,
+    "n": 256
+  },
+  "cold_rust_0.3_cache": {
+    "p50_ms": 0.2146,
+    "p95_ms": 0.2423,
+    "p99_ms": 0.3346,
+    "n": 256
+  },
+  "warm_python_0.2_cache": {
+    "p50_ms": 0.0487,
+    "p95_ms": 0.0546,
+    "p99_ms": 0.0593,
+    "n": 256
+  },
+  "warm_rust_0.3_cache": {
+    "p50_ms": 0.047,
+    "p95_ms": 0.053,
+    "p99_ms": 0.0557,
+    "n": 256
+  }
+}

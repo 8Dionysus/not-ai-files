@@ -1,0 +1,50 @@
+name: Verify sources
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'fedora/**'
+      - 'scripts/**'
+      - '.github/workflows/verify.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'fedora/**'
+      - 'scripts/**'
+      - '.github/workflows/verify.yml'
+permissions:
+  contents: read
+jobs:
+  android-unsigned:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.4'
+      - name: SDK
+        run: sdkmanager 'platforms;android-37.2' 'build-tools;37.0.0'
+      - name: Unsigned source build
+        run: gradle -p android/телефон --console=plain -Pabi=arm64-v8a assembleRelease
+  fedora-source:
+    runs-on: ubuntu-latest
+    container: fedora:45
+    timeout-minutes: 30
+    steps:
+      - name: Install dependencies
+        run: dnf -y install git rust cargo gcc sqlite-devel python3
+      - uses: actions/checkout@v4
+      - name: Rust source tests
+        run: cargo test --manifest-path fedora/Cargo.toml --locked
+      - name: Scripts syntax
+        run: |
+          python3 scripts/versions.py android android-code fedora
+          bash -n scripts/build-release.sh scripts/verify-release.sh
+          sh -n fedora/package.sh

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Files Explorer
+Name[ru]=Проводник
+GenericName=(not)AI Files
+GenericName[ru]=(not)AI Files
+Comment=Local file explorer
+Comment[ru]=Локальный проводник файлов
+Exec=notai-files-launch
+Icon=notai-files
+Terminal=false
+Categories=Utility;FileManager;

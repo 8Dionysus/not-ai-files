@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name=".VaultQaActivity" android:exported="true"/>
+    </application>
+    <instrumentation android:name=".VaultQaInstrumentation" android:targetPackage="work.maister.polka.local"/>
+</manifest>

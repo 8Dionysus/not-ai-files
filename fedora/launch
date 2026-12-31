@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export NOTAI_FILES_CORE="$base/notai-files"
+exec "$base/notai-files-gtk" "$@"

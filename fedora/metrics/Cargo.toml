@@ -1,0 +1,9 @@
+[package]
+name = "abyss-metrics"
+version = "0.1.0"
+edition = "2024"
+description = "Bounded, on-demand local telemetry for Abyss applications"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+rustix = { version = "1", features = ["fs"] }
