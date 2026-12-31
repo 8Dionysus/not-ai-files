@@ -1,0 +1,2 @@
+# GitHub preview release
+Update the version and the matching short notes file, commit the source, build locally with scripts/build-release.sh <android|fedora> dist, and publish with scripts/publish.py. Android requires the pinned existing signer; keys never enter the repo. Tags android-vX.Y.Z and fedora-vX.Y.Z are independent. See python scripts/publish.py --help. It creates a draft, verifies the exact uploaded bytes and publishes the preview; never overwrites tags or release assets.
