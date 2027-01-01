@@ -439,14 +439,19 @@ private fun CollectionScreen(b: Browser, cat: Category, open: (Item, List<Item>,
     val t = LocalTones.current
     val catalog = if(cat == Category.Recent) b.quickRecent ?: b.catalog else b.catalog; val q = b.query; val favorites = b.favorites; val sort = b.sort
     val recent = cat == Category.Recent
-    val prepared by produceState<ListPresentation?>(null,catalog,q,cat,favorites,sort) {
-        value=withContext(Dispatchers.Default) {
+    val rendered by produceState<Pair<Catalog?,ListPresentation?>?>(null,catalog,q,cat,favorites,sort) {
+        val prepared=withContext(Dispatchers.Default) {
             val ctx=currentCoroutineContext()
             val check={ctx.ensureActive()}
             val entries=collectionSelection(cat,catalog,q,favorites,sort,check)
             presentEntries(entries,null,true,recent&&sort==Sort.Time,sort,check)
         }
+        value=catalog to prepared
     }
+    val prepared=rendered?.second
+    // The old projection can remain on screen while a new one is prepared,
+    // but it must not look like the final reconciled inventory.
+    val updating=b.catalogUpdating || (catalog!=null && rendered?.first!==catalog)
     val all=prepared?.all.orEmpty()
     val count=prepared?.all?.size
     val grid=b.collectionTiles(cat)
@@ -464,9 +469,14 @@ private fun CollectionScreen(b: Browser, cat: Category, open: (Item, List<Item>,
                 Text(cat.title,Modifier.weight(1f),fontSize=30.sp,lineHeight=36.sp,fontWeight=FontWeight.SemiBold)
             }
             Text(when { count == null -> b.catalogError ?: "Собираю файлы…"
-                count == 0 -> if (b.catalogUpdating) "Уточняю состав…" else if (cat == Category.Favorites) "Удержите файл и нажмите звезду" else "Пока здесь пусто"
+                count == 0 -> if (updating) "Уточняю состав…" else if (b.catalogError!=null) "Не удалось уточнить состав" else if (cat == Category.Favorites) "Удержите файл и нажмите звезду" else "Пока здесь пусто"
                 else -> plural(count,"файл","файла","файлов")+if(recent&&count==500)" · последние 500" else ""
-            }+if(catalog?.limited==true)" · неполный индекс" else if(b.catalogUpdating&&catalog!=null)" · уточняю" else "",color=t.soft,fontSize=14.sp)
+            }+when {
+                updating && count!=null && count>0 -> " · уточняю"
+                b.catalogError!=null && count!=null && count>0 -> " · не удалось уточнить"
+                catalog?.limited==true -> " · неполный индекс"
+                else -> ""
+            },color=t.soft,fontSize=14.sp)
             SortSwitch(b,Modifier.padding(top=12.dp))
         }
         PullRefreshPane(Modifier.fillMaxSize(), enabled=b.chosen.isEmpty() && b.query==null && b.incoming.isEmpty() && b.carrying.isEmpty(),

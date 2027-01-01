@@ -51,7 +51,36 @@ private fun testProjection() {
     catch(e:IllegalStateException){check(e.message=="cancel fixture")}
     println("PASS: 228 category/sort/query combinations, exact selection/order/group keys, folder hidden/count, recents 500, identity and cancellation")
 }
+private fun testRefresh() {
+    fun e(name:String,mtime:Long,size:Long=1)=Entry(name,Kind.TEXT,size,mtime,parent="storage/Download")
+    val deletedIndexed=e("removed.txt",100)
+    val renamedIndexed=e("old-name.txt",90)
+    val legacy=e("unindexed.html",80)
+    val removedLegacy=e("removed-legacy.txt",70)
+    val collision=e("newly-indexed.txt",60)
+    val formerIndex=Catalog(listOf(deletedIndexed,renamedIndexed))
+    val formerWalk=Catalog(listOf(deletedIndexed,renamedIndexed,legacy,removedLegacy,collision))
+    val carry=unindexedRows(formerWalk,formerIndex)
+    check(carry==listOf(legacy,removedLegacy,collision))
+    val freshCollision=e("newly-indexed.txt",110,22)
+    val newIndex=Catalog(listOf(freshCollision,e("new-name.txt",105)))
+    val preview=indexedPreview(newIndex,carry)
+    check(preview.files==listOf(freshCollision,newIndex.files[1],legacy,removedLegacy))
+    check(deletedIndexed !in preview.files && renamedIndexed !in preview.files)
+    check(preview.files.count{it.name==collision.name}==1)
+    val newUnindexed=e("new-unindexed.txt",115)
+    val walked=Catalog(listOf(newUnindexed,freshCollision,newIndex.files[1],legacy))
+    check(unindexedRows(walked,newIndex)==listOf(newUnindexed,legacy))
+    check(removedLegacy !in walked.files)
+    check(indexedPreview(Catalog(emptyList()),carry).files==carry)
+    check(unindexedRows(walked,null)==walked.files)
+    check(indexedPreview(Catalog(newIndex.files,true),carry).limited)
+    check(Catalog(synthetic(1000),true).recentPreview().let{it.files.size==500&&it.limited})
+    println("PASS: fast index refresh updates indexed deletions/renames, retains prior unindexed until physical reconciliation, deduplicates paths, supports empty/index-unavailable/limited cases")
+}
 fun main(args: Array<String>) {
+    testRefresh()
+    if("--refresh-only" in args)return
     testProjection()
     val rows=synthetic(200_000)
     val fav=rows.take(200).mapTo(hashSetOf()){"${it.parent}/${it.name}"}

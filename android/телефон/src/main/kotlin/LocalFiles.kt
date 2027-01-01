@@ -124,9 +124,8 @@ object LocalFiles {
         Listing(result)
     }
     /** First paint: Android's indexed rows, not a walk across the entire storage. */
-    suspend fun indexedRecent(context: Context): Catalog? = indexed(context,500)
-    suspend fun indexedCatalog(context: Context): Catalog? = indexed(context,200_000)
-    private suspend fun indexed(context: Context, limit: Int): Catalog? = withContext(Dispatchers.IO) {
+    suspend fun indexedCatalog(context: Context): Catalog? = withContext(Dispatchers.IO) {
+        val limit=200_000
         val started = android.os.SystemClock.elapsedRealtime()
         val root = directory(ROOT)
         val prefix = root.path + File.separator
@@ -136,11 +135,12 @@ object LocalFiles {
             putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf("$prefix%", "12289"))
             putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf("date_modified"))
             putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
-            putInt(ContentResolver.QUERY_ARG_LIMIT, if(limit==500) 1000 else limit+1)
+            putInt(ContentResolver.QUERY_ARG_LIMIT, limit+1)
         }
         val result = ArrayList<Entry>()
         try {
-            context.contentResolver.query(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), projection, arguments, null)?.use { cursor ->
+            val cursor=context.contentResolver.query(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), projection, arguments, null) ?: return@withContext null
+            cursor.use { cursor ->
                 while (cursor.moveToNext() && result.size < limit) {
                     ensureActive()
                     val path = cursor.getString(0) ?: continue
@@ -157,47 +157,43 @@ object LocalFiles {
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (_: Exception) { return@withContext null }
         Log.d("PolkaCatalog","index limit=$limit rows=${result.size} ms=${android.os.SystemClock.elapsedRealtime()-started}")
-        if(result.isEmpty()) null else Catalog(result.distinctBy { it.parent+"/"+it.name }.sortedByDescending { it.mtime }, result.size>=200_000)
+        Catalog(result.distinctBy { it.parent+"/"+it.name }.sortedByDescending { it.mtime }, result.size>=limit)
     }
     /** Full catalogue uses one no-follow stat per file, with a cached canonical root. */
-    suspend fun catalog(partialUpdates: Boolean = true, onRecent: suspend (Catalog) -> Unit = {}, onPartial: suspend (Catalog) -> Unit = {}): Catalog = withContext(Dispatchers.IO) {
+    suspend fun catalog(partialUpdates: Boolean = false, onPartial: suspend (Catalog) -> Unit = {}): Catalog = withContext(Dispatchers.IO) {
         val started = android.os.SystemClock.elapsedRealtime()
         val root = directory(ROOT)
         val result = ArrayList<Entry>()
         val queue = ArrayDeque<File>(); queue.add(root)
         var walked = 0
-        var lastPreview = started
         var lastPartial = started
-        var topChanged = false
-        val top = java.util.PriorityQueue<Entry>(compareBy { it.mtime })
+        var incomplete = false
         while (queue.isNotEmpty() && walked < 200_000) {
             ensureActive()
             val dir = queue.removeFirst()
             val relative = dir.relativeTo(root).invariantSeparatorsPath
             val parent = ROOT + if (dir == root) "" else "/$relative"
-            for (f in dir.listFiles().orEmpty()) {
+            val children=dir.listFiles()
+            if(children==null){if(dir==root)throw Refused(403,"Нет доступа к хранилищу");incomplete=true;continue}
+            for (f in children) {
                 ensureActive()
                 if (f.name.startsWith('.') || (dir.name.equals("Android",true) && f.name.lowercase() in setOf("data","obb"))) continue
                 if (++walked > 200_000) break
-                val attrs = try { Files.readAttributes(f.toPath(), BasicFileAttributes::class.java,LinkOption.NOFOLLOW_LINKS) } catch (_: IOException) { continue } catch (_: SecurityException) { continue }
+                val attrs = try { Files.readAttributes(f.toPath(), BasicFileAttributes::class.java,LinkOption.NOFOLLOW_LINKS) } catch (_: java.nio.file.NoSuchFileException) { continue } catch (_: IOException) { incomplete=true;continue } catch (_: SecurityException) { incomplete=true;continue }
                 if (attrs.isSymbolicLink) continue
                 if (attrs.isDirectory) queue.add(f)
                 else if(attrs.isRegularFile) {
                     val e = Entry(f.name,kindName(f.name),attrs.size(),attrs.lastModifiedTime().toMillis(),-1,parent)
                     result.add(e)
-                    if(top.size<500) { top.add(e);topChanged=true } else if(e.mtime>(top.peek()?.mtime?:0)) { top.poll();top.add(e);topChanged=true }
                 }
             }
             val now = android.os.SystemClock.elapsedRealtime()
-            if(topChanged && now-lastPreview>500) {
-                topChanged=false;lastPreview=now; onRecent(Catalog(top.toList().sortedByDescending { it.mtime }))
-            }
             if(partialUpdates && result.isNotEmpty() && now-lastPartial>1000) {
                 lastPartial=now; onPartial(Catalog(result.sortedByDescending { it.mtime }))
             }
         }
         Log.d("PolkaCatalog","walk files=${result.size} ms=${android.os.SystemClock.elapsedRealtime()-started}")
-        Catalog(result.sortedByDescending { it.mtime }, walked >= 200_000)
+        Catalog(result.sortedByDescending { it.mtime }, incomplete || walked >= 200_000)
     }
     private fun movable(a: String): File = file(a).also { if (a==ROOT || a=="$ROOT/$TRASH" || !it.exists()) reject("Этот объект нельзя переместить") }
     private fun newName(parent: File, n: String): File {

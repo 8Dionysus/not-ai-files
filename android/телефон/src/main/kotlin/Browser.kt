@@ -14,6 +14,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -58,8 +59,10 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var catalogUpdating by mutableStateOf(false); private set
     var catalogError by mutableStateOf<String?>(null); private set
     private var catalogJob: Job? = null
+    private var catalogFast: CompletableDeferred<Unit>? = null
     private var loadedAt = 0L
-    private var catalogComplete = false
+    private var legacyUnindexed = emptyList<Entry>()
+    private var reconcileAfterMutation = false
     var favorites by mutableStateOf(prefs.getStringSet("favorites", emptySet())?.toSet().orEmpty()); private set
     val recentTab get() = category == Category.Recent
     fun collection(c: Category) {
@@ -67,42 +70,58 @@ class Browser(app: Application) : AndroidViewModel(app) {
         refreshCatalog()
     }
     fun overview() { closeSearch(); chosen.clear(); path.clear(); category = null }
-    fun refreshCatalog(force: Boolean = false) {
-        if (!force && catalogJob?.isActive == true) return
+    fun refreshCatalog(force: Boolean = false, afterMutation: Boolean = false) {
+        // Explicit refresh gestures/buttons join the existing work. Only an
+        // actual app operation during a walk warrants one follow-up reconciliation.
+        if (catalogJob?.isActive == true) {
+            if (afterMutation) reconcileAfterMutation = true
+            return
+        }
         if (!force && catalog != null && android.os.SystemClock.elapsedRealtime() - loadedAt < 15_000) return
-        catalogJob?.cancel(); catalogError = null; catalogUpdating = true
-        catalogJob = viewModelScope.launch {
+        val ready=CompletableDeferred<Unit>()
+        catalogFast=ready
+        catalogError=null;catalogUpdating=true
+        val started=android.os.SystemClock.elapsedRealtime()
+        catalogJob=viewModelScope.launch {
             try {
-                val indexed = LocalFiles.indexedRecent(getApplication())
-                if (indexed != null) quickRecent = indexed
-                // All categories immediately get their indexed subset instead of blocking on the physical walk.
-                val indexedAll = LocalFiles.indexedCatalog(getApplication())
-                if(indexedAll != null && !catalogComplete) catalog = indexedAll
-                // The full scan runs on IO. Never rebuild/sort the preview on Main.
-                var recentSnapshot = quickRecent?.files.orEmpty()
-                val needsPartial = !catalogComplete
-                catalog = LocalFiles.catalog(partialUpdates=needsPartial,onRecent={ partial ->
-                    val next = mergeCatalog(partial.files,recentSnapshot,500)
-                    if(next != recentSnapshot) {
-                        recentSnapshot=next
-                        withContext(Dispatchers.Main){quickRecent=Catalog(next)}
+                val indexed=LocalFiles.indexedCatalog(getApplication())
+                if(indexed!=null) {
+                    val legacy=legacyUnindexed
+                    val preview=withContext(Dispatchers.Default){indexedPreview(indexed,legacy)}
+                    catalog=preview;quickRecent=preview.recentPreview()
+                    android.util.Log.d("PolkaCatalog","fast rows=${preview.files.size} ms=${android.os.SystemClock.elapsedRealtime()-started}")
+                    // Release the pull gesture on the newly published fast view;
+                    // catalogUpdating remains true until the actual physical walk.
+                    ready.complete(Unit)
+                }else android.util.Log.d("PolkaCatalog","index unavailable; walking")
+                // No index: keep the spinner until the real walk finishes. A
+                // first-ever partial result helps populate the otherwise empty UI.
+                val physical=LocalFiles.catalog(partialUpdates=indexed==null && catalog==null,onPartial={ partial ->
+                    val recent=partial.recentPreview()
+                    withContext(Dispatchers.Main){
+                        catalog=partial;quickRecent=recent;legacyUnindexed=partial.files
                     }
-                },onPartial={ partial ->
-                    val merged=Catalog(mergeCatalog(partial.files,indexedAll?.files.orEmpty()))
-                    withContext(Dispatchers.Main){catalog=merged}
                 })
-                quickRecent = Catalog(catalog!!.files.take(500), catalog!!.limited)
-                catalogComplete = true
-                loadedAt = android.os.SystemClock.elapsedRealtime()
+                val legacy=withContext(Dispatchers.Default){unindexedRows(physical,indexed)}
+                legacyUnindexed=legacy
+                catalog=physical;quickRecent=physical.recentPreview()
+                loadedAt=android.os.SystemClock.elapsedRealtime()
+                android.util.Log.d("PolkaCatalog","reconciled rows=${physical.files.size} ms=${loadedAt-started} partial=${physical.limited}")
             }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { catalogError = human(e) }
-            finally { if (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isActive == true) catalogUpdating = false }
+            catch(e:CancellationException){throw e}
+            catch(e:Exception){catalogError=human(e);loadedAt=0}
+            finally {
+                ready.complete(Unit)
+                if(kotlin.coroutines.coroutineContext[Job]?.isActive==true) {
+                    catalogJob=null;catalogUpdating=false
+                    if(reconcileAfterMutation){reconcileAfterMutation=false;refreshCatalog(true)}
+                }
+            }
         }
     }
     suspend fun refreshCatalogAndWait() {
-        if (!catalogUpdating) refreshCatalog(true)
-        catalogJob?.join()
+        refreshCatalog(true)
+        catalogFast?.await()
     }
     fun collectionEntries(c: Category): List<Entry>? = filterCollection(c, if(c==Category.Recent) quickRecent?:catalog else catalog,query,favorites,sort)
     companion object {
@@ -157,8 +176,8 @@ class Browser(app: Application) : AndroidViewModel(app) {
     }
 
     fun tell(text: String, action: String? = null, act: (() -> Unit)? = null) { note = Note(text, action, act) }
-    private fun attempt(f: suspend () -> Unit) = viewModelScope.launch {
-        try { f() } catch (e: CancellationException) { throw e } catch (e: Exception) { tell(human(e)) } finally { if (catalog != null || quickRecent != null) refreshCatalog(true) }
+    private fun attempt(reconcileCatalog:Boolean=true,f: suspend () -> Unit) = viewModelScope.launch {
+        try { f() } catch (e: CancellationException) { throw e } catch (e: Exception) { tell(human(e)) } finally { if (reconcileCatalog && (catalog != null || quickRecent != null || catalogUpdating)) refreshCatalog(true,afterMutation=true) }
     }
     private fun human(e: Throwable) = if (e is Refused) e.message!! else e.message ?: "Не удалось выполнить действие"
 
@@ -246,7 +265,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun refreshFolder(s:Shelf):Job {
         folderRefreshes[s]?.takeIf { it.isActive }?.let { return it }
         s.refreshing=true
-        val job=attempt {
+        val job=attempt(reconcileCatalog=false) {
             try {
                 val l=prepared(s.addr)
                 if(here===s){show(s,l);ahead[s.addr]=l}

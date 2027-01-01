@@ -131,6 +131,23 @@ fun mergeCatalog(physical: List<Entry>, indexed: List<Entry>, limit: Int = Int.M
     }
     return result
 }
+/** Keep only physically observed rows missing from the latest available index.
+ * If the index was unavailable, all observed rows are potential unindexed files.
+ */
+fun unindexedRows(physical: Catalog, indexed: Catalog?): List<Entry> {
+    if (indexed == null) return physical.files
+    val keys=indexed.files.mapTo(HashSet(indexed.files.size*2)){it.parent to it.name}
+    return physical.files.filterNot { (it.parent to it.name) in keys }
+}
+
+/** Fast, provisional view: current index wins on path collisions; preserve the
+ * unindexed rows from the previous walk until the next physical reconciliation.
+ */
+fun indexedPreview(indexed: Catalog, legacy: List<Entry>): Catalog =
+    Catalog(mergeCatalog(indexed.files,legacy),indexed.limited)
+
+fun Catalog.recentPreview(): Catalog = Catalog(files.take(500),limited)
+
 private val codeExtensions = setOf("rs","kt","kts","java","py","c","cpp","h","hpp","cs","go","zig","lua","rb","php","js","jsx","ts","tsx","sh","bash","fish","ps1","sql","html","css","scss","json","toml","yaml","yml","xml","asm","wasm","ipynb")
 private val booksExtensions = setOf("epub","fb2","mobi","azw","azw3","djvu","pdf","cbz","cbr")
 private val tablesExtensions = setOf("csv","tsv","xls","xlsx","ods","parquet","feather")

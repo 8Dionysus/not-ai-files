@@ -18,8 +18,8 @@ android {
         applicationId = "work.maister.polka.local"
         minSdk = 34
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.8.2"
+        versionCode = 11
+        versionName = "0.8.3"
         ndk { abiFilters += providers.gradleProperty("abi").getOrElse("arm64-v8a") }
     }
     signingConfigs.create("own") {

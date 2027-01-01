@@ -112,3 +112,15 @@ HTML может объявить `<meta name="abyss:version" content="1.2.3">` �
 - Disk thumbnail compression is serialised separately from the bounded decoder pool, with no write wait on the display path.
 - On a synthetic 200,000-entry JVM fixture, using the same production category logic and equal category counts: Code allocated 392,000,056 → 9,600,056 bytes per median pass; Models 198,400,024 → 9,600,056. In one before/after run p50 CPU/wall operation times were 72.48 → 10.56 ms and 29.63 → 9.85 ms; these are host JVM operation timings under shared load, **not phone startup or UI frame timings**. Downloads allocation unchanged. The exact membership rules and order/group/count behavior are tested with `qa/catalog-performance/run.sh` (optionally `--bench`) using cached Kotlin 2.5 compiler dependencies.
 - No change to package identity, storage permissions, local-only operation or vault format. Physical Android startup, scroll and thumbnail latency require on-device QA.
+
+## 0.8.3 preview — quick refresh, real reconciliation
+
+One MediaStore catalogue query supplies all collections and the recent subset.
+On successful query, the provisional snapshot is immediately published and
+pull-refresh releases; the list keeps an explicit “уточняю” indicator until
+the bounded physical walk completes. Previously observed files absent from
+the index remain in the provisional snapshot, then the actual walk replaces
+it. A null/failed index waits for physical reconciliation. Repeated refresh
+requests join the in-flight job; only actual app file operations during a walk
+queue a follow-up. Refreshing an ordinary folder does not rebuild the global
+catalogue. Error/limited scans are not represented as complete inventories.
