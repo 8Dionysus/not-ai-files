@@ -1,4 +1,4 @@
-# (not)AI Files — Fedora 0.3.0
+# (not)AI Files — Fedora 0.4.0
 
 Local explorer, independent of network Polka. Rust filesystem core, GTK4/PyGObject native desktop shell, SQLite metadata index and common abyss-metrics. Design follows Polka Local 0.5 (compact navigation, recents, artifact category, indexed search). Local-first application.
 
@@ -71,3 +71,35 @@ To run from a dev checkout instead, set `NOTAI_FILES_PROVENANCE_LIB` and
 `NOTAI_FILES_PROVENANCE_CLI` to the built 0.2 release artifacts, then run
 `./notai-files-gtk`. The portable archive has these adjacent automatically;
 `./launch` works without setting environment variables. No cloud/network.
+
+## 0.4.0 — preview thumbnails and copy drag-and-drop
+
+The list displays local PNG, JPEG, WebP, GIF (first frame), BMP and TIFF
+(first page) thumbnails along with existing artifact previews. Two workers
+decode only the visible range plus a small look-ahead, with a bounded
+256-entry in-memory photo cache keyed by file stats. JPEG orientation is
+respected. Files over 16 MiB, over 24M decoded pixels, beyond 8192px,
+corrupt, unsupported or unsafe files show the normal generic icon. No
+video/executable/HTML rendering in the image preview path, no disk cache
+or external requests. Search text survives sorting.
+
+Drag ordinary local files onto a folder row or into the open directory.
+Supports the native GTK FileList type, up to 32 files per drop, **copy
+only**: symlinks, directories, remote files and existing names are rejected.
+The source is not deleted. Each destination is a new private-mode file,
+published atomically by no-overwrite hard-link; a failed or interrupted
+source copy cannot replace an existing name. On filesystems without
+hard-link support, the operation fails safely; use the existing explicit
+copy/paste instead. Partial batch success is reported by copied count.
+The original clipboard move action remains independent.
+
+QA: Python photo-cache fixtures, existing provenance tests and the mapped
+GTK Wayland workflow (isolated virtual monitor, real widget/controller
+signals). Pointer-driven cross-application drag and physical desktop QA
+remain separate; category reorder, videos/PDF thumbnails and full gallery
+view are not implemented.
+
+Reproduce local archive QA (requires Mutter, D-Bus, system GTK/PyGObject
+and Pillow): `./run-ui-qa.sh /path/to/notAI-Files-Fedora-0.4.0-x86_64.tar.gz`.
+It creates a separate headless Wayland monitor and temporary HOME/state,
+checks the exact payload, exercises fixtures, and does not install the app.

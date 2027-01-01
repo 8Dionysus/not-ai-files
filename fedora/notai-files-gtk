@@ -1,11 +1,12 @@
 #!/usr/bin/python3
-import gi,os,pathlib,subprocess,threading,json,sys,datetime,tempfile,concurrent.futures
-from artifact_presentation import Cache, ARTIFACT_EXT
+import gi,os,pathlib,subprocess,threading,json,sys,datetime,tempfile,concurrent.futures,stat,secrets
+from artifact_presentation import Cache, PhotoCache, ARTIFACT_EXT, PHOTO_FORMATS
 from provenance_native import inspect_selected
 gi.require_version("Gtk","4.0")
 gi.require_version("GdkPixbuf","2.0")
-from gi.repository import Gtk,Gio,GLib,Gdk,GdkPixbuf
+from gi.repository import Gtk,Gio,GLib,Gdk,GdkPixbuf,GObject
 ARTIFACT_CACHE=Cache()
+PHOTO_CACHE=PhotoCache()
 ARTIFACT_POOL=concurrent.futures.ThreadPoolExecutor(max_workers=2,thread_name_prefix="artifact-preview")
 BASE=pathlib.Path(__file__).resolve().parent
 CORE=pathlib.Path(os.environ.get("NOTAI_FILES_CORE",BASE/"target/release/notai-files"))
@@ -34,10 +35,57 @@ def save_settings(s):
   os.replace(tmp,STATE/"settings.json")
  finally:
   if os.path.exists(tmp):os.unlink(tmp)
+class CopyTarget:
+ """Pin destination directory, copy complete regular files, publish atomically
+ without replacing any name. Fail closed on symlinks or unsupported FS links."""
+ def __init__(self,folder,sources):
+  self.folder=folder;self.sources=sources;self.fd=None
+ def __enter__(self):
+  self.fd=os.open(self.folder,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_RDONLY)
+  try:
+   names=set()
+   for source in self.sources:
+    name=os.path.basename(source)
+    if not name or name in (".","..") or name in names or not stat.S_ISREG(os.lstat(source).st_mode):
+     raise ValueError("Только обычные файлы с уникальными именами")
+    names.add(name)
+    try:os.stat(name,dir_fd=self.fd,follow_symlinks=False)
+    except FileNotFoundError:pass
+    else:raise FileExistsError(f"Уже существует: {name}")
+   return self
+  except BaseException:
+   os.close(self.fd);self.fd=None;raise
+ def __exit__(self,*_):
+  os.close(self.fd);self.fd=None
+ def copy(self,source):
+  name=os.path.basename(source);temp=".notai-copy-"+secrets.token_hex(12)
+  src=os.open(source,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+  created=False
+  try:
+   before=os.fstat(src)
+   if not stat.S_ISREG(before.st_mode):raise ValueError("Не обычный файл")
+   out=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_CLOEXEC,0o600,dir_fd=self.fd);created=True
+   with os.fdopen(out,"wb") as fw,os.fdopen(src,"rb",closefd=False) as fr:
+    remaining=before.st_size
+    while remaining:
+     data=fr.read(min(remaining,1024*1024))
+     if not data:raise OSError("Исходный файл укоротился во время копирования")
+     fw.write(data);remaining-=len(data)
+    fw.flush()
+    after=os.fstat(src)
+    if (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+     raise OSError("Исходный файл изменился во время копирования")
+    os.fsync(fw.fileno())
+   # link() is atomic and refuses any existing destination, even a dangling symlink.
+   os.link(temp,name,src_dir_fd=self.fd,dst_dir_fd=self.fd,follow_symlinks=False)
+  finally:
+   os.close(src)
+   if created:os.unlink(temp,dir_fd=self.fd)
+
 class Window(Gtk.ApplicationWindow):
  def __init__(self,app):
   super().__init__(application=app,title="(not)AI Files")
-  self.set_default_size(920,650);self.settings=read_settings();self.mode="overview";self.loc=str(pathlib.Path.home());self.rows=[];self.gen=0;self.busy=False;self.clip=None;self.qtimer=0;self.render_epoch=0;self.artifact_jobs=[]
+  self.set_default_size(920,650);self.settings=read_settings();self.mode="overview";self.loc=str(pathlib.Path.home());self.rows=[];self.gen=0;self.busy=False;self.clip=None;self.qtimer=0;self.render_epoch=0;self.artifact_jobs=[];self.preview_scan_id=0;self.transfer_busy=False
   self.sort=self.settings.get("sort","recent");self.hidden=self.settings.get("hidden",False)
   css=Gtk.CssProvider();css.load_from_data(b".artifact-version { font-size: 0.75em; border-radius: 7px; padding: 2px 7px; background-color: alpha(@theme_fg_color, 0.09); }")
   Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -56,7 +104,11 @@ class Window(Gtk.ApplicationWindow):
   for title,icon,fn in [("Обзор","folder-symbolic",lambda *_:self.overview()),("Недавние","document-open-recent-symbolic",lambda *_:self.category("all")),("Избранное","starred-symbolic",lambda *_:self.favorites())]+[(name,icon,lambda *_,k=key:self.category(k)) for key,name,icon in CATEGORIES]:
    b=Gtk.Button();b.add_css_class("flat");box=Gtk.Box(spacing=9);box.append(Gtk.Image.new_from_icon_name(icon));box.append(txt(title));b.set_child(box);b.connect("clicked",fn);left.append(b)
   self.list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE);self.list.add_css_class("boxed-list");self.list.connect("row-activated",self.open_row)
-  sc=Gtk.ScrolledWindow();sc.set_child(self.list);self.pane.set_end_child(sc)
+  self.drop_target=Gtk.DropTarget.new(Gdk.FileList,Gdk.DragAction.COPY);self.drop_target.connect("drop",self.drop_files);self.list.add_controller(self.drop_target)
+  self.list.set_tooltip_text("Перетащите обычные локальные файлы на папку или в открытый каталог · копирование без перезаписи")
+  self.scroller=Gtk.ScrolledWindow();self.scroller.set_child(self.list);self.pane.set_end_child(self.scroller)
+  self.scroller.get_vadjustment().connect("value-changed",self.schedule_previews)
+  self.scroller.get_vadjustment().connect("changed",self.schedule_previews)
   bar=Gtk.Box(spacing=6)
   for icon,tip,fn in [("folder-new-symbolic","Новая папка",self.mkdir),("edit-copy-symbolic","Копировать файл",lambda *_:self.copy(False)),("edit-cut-symbolic","Переместить файл",lambda *_:self.copy(True)),("edit-paste-symbolic","Вставить",self.paste),("document-edit-symbolic","Переименовать",self.rename),("user-trash-symbolic","В корзину",self.trash),("starred-symbolic","Добавить/убрать избранное",self.toggle_fav)]:
    b=Gtk.Button.new_from_icon_name(icon);b.set_tooltip_text(tip);b.connect("clicked",fn);bar.append(b)
@@ -77,7 +129,28 @@ class Window(Gtk.ApplicationWindow):
    else:done(d)
    return False
   threading.Thread(target=worker,daemon=True).start()
+ def schedule_previews(self,*_):
+  if self.preview_scan_id:return
+  def scan():
+   self.preview_scan_id=0
+   adj=self.scroller.get_vadjustment();top=adj.get_value();height=adj.get_page_size()
+   # Small forward look-ahead; offscreen rows remain cheap native icons.
+   first=max(0,int(top-220));last=int(top+height+320)
+   if height>0:
+    start=self.list.get_row_at_y(first)
+    row=start or self.list.get_first_child()
+   else:row=self.list.get_first_child()
+   n=0
+   while row:
+    if n>=24 or (height>0 and row.get_allocation().y>last):break
+    preview=getattr(row,"preview_start",None)
+    if preview:
+     row.preview_start=None;preview()
+    row=row.get_next_sibling();n+=1
+   return False
+  self.preview_scan_id=GLib.idle_add(scan)
  def clear(self):
+  if self.preview_scan_id:GLib.source_remove(self.preview_scan_id);self.preview_scan_id=0
   self.render_epoch+=1
   for job in self.artifact_jobs:job.cancel()
   self.artifact_jobs=[]
@@ -86,17 +159,18 @@ class Window(Gtk.ApplicationWindow):
   vals=[special(v) for v in [GLib.UserDirectory.DIRECTORY_DOWNLOAD,GLib.UserDirectory.DIRECTORY_DOCUMENTS,GLib.UserDirectory.DIRECTORY_PICTURES,GLib.UserDirectory.DIRECTORY_VIDEOS,GLib.UserDirectory.DIRECTORY_MUSIC,GLib.UserDirectory.DIRECTORY_DESKTOP]]
   return list(dict.fromkeys(x for x in vals if x and os.path.isdir(x) and x!=str(pathlib.Path.home())))
  def overview(self):
-  self.gen+=1;self.mode="overview";self.loc=str(pathlib.Path.home());self.location.set_text(self.loc);self.clear();self.rows=[]
+  self.gen+=1;self.busy=False;self.mode="overview";self.loc=str(pathlib.Path.home());self.location.set_text(self.loc);self.clear();self.rows=[]
   for p in [str(pathlib.Path.home()),*self.roots(),"/mnt","/media","/"]:
    if os.path.isdir(p):self.add_row({"name":os.path.basename(p) or "/","path_hex":os.fsencode(p).hex(),"parent":p,"kind":"folders","is_dir":True,"is_symlink":False,"modified":0,"bytes":0})
   self.status.set_text("Обзор · локальные папки")
  def favorites(self):
-  self.gen+=1;self.mode="favorites";self.clear()
+  self.gen+=1;self.busy=False;self.mode="favorites";self.clear()
   for p in self.settings.get("favorites",[]):
    if os.path.lexists(p):self.add_row({"name":os.path.basename(p) or "/","path_hex":os.fsencode(p).hex(),"parent":os.path.dirname(p),"kind":"folders" if os.path.isdir(p) else "other","is_dir":os.path.isdir(p),"is_symlink":os.path.islink(p),"modified":0,"bytes":0})
   self.status.set_text("Избранное")
  def navigate(self,p):
   self.mode="folder";self.loc=os.path.abspath(os.path.expanduser(p));self.location.set_text(self.loc);self.search.set_text("");self.status.set_text("Загрузка…")
+  self.clear();self.rows=[]
   self.async_call(("list",self.loc,self.sort,"hidden" if self.hidden else "visible"),self.populate)
  def up(self,*_):
   if self.mode=="folder":self.navigate(os.path.dirname(self.loc))
@@ -120,7 +194,7 @@ class Window(Gtk.ApplicationWindow):
   else:self.overview()
  def set_sort(self,*_):
   self.sort=["recent","name","type"][self.sort_control.get_selected()];self.settings["sort"]=self.sort;self.persist()
-  if self.mode=="folder":self.navigate(self.loc)
+  if self.mode=="folder":self.async_call(("list",self.loc,self.sort,"hidden" if self.hidden else "visible"),self.populate)
   elif self.mode=="category":self.query()
  def search_changed(self,*_):
   if self.qtimer:GLib.source_remove(self.qtimer)
@@ -148,7 +222,19 @@ class Window(Gtk.ApplicationWindow):
   if detail:col.append(txt(detail,"dim-label"))
   box.append(col);row.set_child(box);self.list.append(row)
   p=pathlib.Path(path(e))
-  if not e.get("is_dir") and not e.get("is_symlink") and (e["kind"] in ("artifacts","code","documents") or p.suffix.lower() in ARTIFACT_EXT):
+  icon.set_pixel_size(24)
+  if not e.get("is_dir") and not e.get("is_symlink"):
+   drag=Gtk.DragSource(actions=Gdk.DragAction.COPY)
+   def prepare(*_):
+    try:
+     if not stat.S_ISREG(p.lstat().st_mode):return None
+     files=Gdk.FileList.new_from_list([Gio.File.new_for_path(str(p))])
+     value=GObject.Value(Gdk.FileList);value.set_boxed(files)
+     return Gdk.ContentProvider.new_for_value(value)
+    except (OSError,TypeError,GLib.Error):return None
+   drag.connect("prepare",prepare);row.add_controller(drag)
+  photo=p.suffix.lower() in PHOTO_FORMATS
+  if not e.get("is_dir") and not e.get("is_symlink") and (photo or e["kind"] in ("artifacts","code","documents") or p.suffix.lower() in ARTIFACT_EXT):
    icon.set_pixel_size(40);epoch=self.render_epoch
    def update(meta,pixels):
     if self.render_epoch!=epoch or row.get_parent() is not self.list:return False
@@ -158,12 +244,46 @@ class Window(Gtk.ApplicationWindow):
     if meta.get("version"):
      badge.set_text(meta["version"]);badge.set_visible(True);badge.set_tooltip_text("Заявленная версия артефакта · подпись не проверена")
     return False
-   job=ARTIFACT_POOL.submit(ARTIFACT_CACHE.get,p);self.artifact_jobs.append(job)
-   def done(f):
-    if not f.cancelled():
-     try:m,pixels=f.result();GLib.idle_add(update,m,pixels)
-     except Exception:pass
-   job.add_done_callback(done)
+   def preview():
+    job=ARTIFACT_POOL.submit(lambda: ({},PHOTO_CACHE.get(p)) if photo else ARTIFACT_CACHE.get(p));self.artifact_jobs.append(job)
+    def done(f):
+     if not f.cancelled():
+      try:m,pixels=f.result();GLib.idle_add(update,m,pixels)
+      except Exception:pass
+    job.add_done_callback(done)
+   row.preview_start=preview
+   self.schedule_previews()
+ def drop_files(self,_,value,x,y):
+  if self.busy or self.transfer_busy or not isinstance(value,Gdk.FileList):return False
+  row=self.list.get_row_at_y(int(y))
+  if row and row.entry.get("is_dir") and not row.entry.get("is_symlink"):
+   folder=path(row.entry)
+  elif row and row.entry.get("is_symlink"):
+   self.status.set_text("Символьная ссылка не является папкой назначения");return False
+  elif self.mode=="folder":folder=self.loc
+  else:return False
+  files=value.get_files()
+  if not files or len(files)>32 or any(not f.is_native() or f.get_path() is None for f in files):
+   self.status.set_text("Только до 32 локальных обычных файлов");return False
+  sources=[f.get_path() for f in files]
+  self.transfer_busy=True;self.status.set_text("Копирование без перезаписи…")
+  def worker():
+   count=0;error=None
+   try:
+    with CopyTarget(folder,sources) as target:
+     for p in sources:target.copy(p);count+=1
+   except Exception as exc:error=str(exc)
+   def finish():
+    self.transfer_busy=False
+    message=f"Скопировано: {count}" + (f" · {error}" if error else "")
+    if self.mode=="folder" and self.loc==folder:
+     def done(rows):
+      self.populate(rows);self.status.set_text(message)
+     self.async_call(("list",self.loc,self.sort,"hidden" if self.hidden else "visible"),done)
+    else:self.status.set_text(message)
+    return False
+   GLib.idle_add(finish)
+  threading.Thread(target=worker,daemon=True).start();return True
  def selected(self):
   r=self.list.get_selected_row();return path(r.entry) if r else None
  def open_row(self,_,row):

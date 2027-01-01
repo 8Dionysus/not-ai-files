@@ -2,7 +2,7 @@
 from collections import OrderedDict
 import os, pathlib, stat, hashlib, threading, io
 from provenance_native import presentation
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 RASTERS={".png": "PNG",".jpg":"JPEG",".jpeg":"JPEG",".webp":"WEBP"}
 HTML_EXT={".html",".htm"}
 MODEL_EXT={".glb",".gltf",".obj",".stl",".usdz",".blend"}
@@ -127,3 +127,46 @@ class Cache:
             self.entries.move_to_end(key)
             while len(self.entries)>self.capacity:self.entries.popitem(last=False)
         return result
+
+
+# Ordinary image previews are separate from provenance, never versions or trust.
+# Limit compressed bytes, format, dimensions, decoded pixels and cache memory.
+PHOTO_FORMATS={**RASTERS,".gif":"GIF",".bmp":"BMP",".tif":"TIFF",".tiff":"TIFF"}
+MAX_PHOTO_BYTES=16*1024*1024
+MAX_PHOTO_PIXELS=24_000_000
+
+class PhotoCache:
+    def __init__(self,capacity=256):
+        self.capacity=capacity;self.entries=OrderedDict();self.lock=threading.Lock()
+    def stamp(self,p):
+        try:
+            s=p.lstat()
+            if not stat.S_ISREG(s.st_mode):return None
+            return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+        except OSError:return None
+    def get(self,p):
+        p=pathlib.Path(p);key=str(p);fmt=PHOTO_FORMATS.get(p.suffix.lower());before=self.stamp(p)
+        if not fmt or not before or before[2]>MAX_PHOTO_BYTES:return None
+        with self.lock:
+            old=self.entries.get(key)
+            if old and old[0]==before:
+                self.entries.move_to_end(key);return old[1]
+        px=None
+        raw=read_local(p.parent,p.name,MAX_PHOTO_BYTES)
+        if raw:
+            try:
+                with Image.open(io.BytesIO(raw),formats=[fmt]) as im:
+                    if im.width<=8192 and im.height<=8192 and im.width*im.height<=MAX_PHOTO_PIXELS:
+                        # JPEG draft reduces decode cost. Other formats stay bounded.
+                        im.draft("RGB",(96,96))
+                        oriented=ImageOps.exif_transpose(im)
+                        oriented.thumbnail((48,48),Image.Resampling.LANCZOS)
+                        bg=Image.new("RGBA",(48,48),(0,0,0,0))
+                        bg.alpha_composite(oriented.convert("RGBA"),((48-oriented.width)//2,(48-oriented.height)//2))
+                        px=bg.tobytes()
+            except (OSError,ValueError,Image.DecompressionBombError,SyntaxError):pass
+        if before!=self.stamp(p):return None
+        with self.lock:
+            self.entries[key]=(before,px);self.entries.move_to_end(key)
+            while len(self.entries)>self.capacity:self.entries.popitem(last=False)
+        return px
