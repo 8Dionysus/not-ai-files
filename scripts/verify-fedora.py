@@ -6,7 +6,7 @@ root=f'notAI-Files-Fedora-{version}'
 expected={"launch","install-user.sh","notai-files.desktop","libabyss_provenance_core.so","provenance_native.py","abyss-provenance-core","PROVENANCE-CORE.md","artifact_presentation.py","notai-files-gtk","notai-files","PROVENANCE-CORE-RECEIPT.json","README.md","notai-files.svg"}
 # Conservative owner paths and common high-entropy credentials. This is a bounded
 # release check, not a universal secrets detector.
-private=re.compile(rb'/home/[^/\0\r\n]{1,80}/(?:\.cargo|\.config|[A-Za-z0-9_.-]+)/|/abyss/Scratch/|/srv/abyss-machine/|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|sk-(?:proj-|svcacct-)[A-Za-z0-9_-]{20,}|(?<![0-9])[0-9]{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])')
+private=re.compile(rb'/home/[^/\0\r\n]{1,80}/(?:\.cargo|\.config|[A-Za-z0-9_.-]+)/|/abyss/[^/\0\r\n]{1,80}/|/srv/[^/\0\r\n]{1,80}/|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|sk-(?:proj-|svcacct-)[A-Za-z0-9_-]{20,}|(?<![0-9])[0-9]{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])')
 with tarfile.open(sys.argv[1]) as t:
     found={}
     for m in t.getmembers():
