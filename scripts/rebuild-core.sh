@@ -14,10 +14,15 @@ while read -r _ file; do
   mkdir -p "$temp/src/$(dirname "$file")";cp "$src/$file" "$temp/src/$file"
 done < "$base/provenance-core-0.2.0-source.sha256"
 (cd "$temp/src" && sha256sum -c "$base/provenance-core-0.2.0-source.sha256")
-(cd "$temp/src" && CARGO_TARGET_DIR="$temp/target" cargo build --release --locked ${CARGO_OFFLINE:+--offline})
+# Remap owner/toolchain paths out of all Rust diagnostics and panic strings.
+(
+    cd "$temp/src"
+    export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo-home"$'\x1f'"--remap-path-prefix=$HOME=/build-home"$'\x1f'"--remap-path-prefix=$PWD=/source/provenance"$'\x1f'"--remap-path-prefix=$temp/target=/build-target"
+    CARGO_TARGET_DIR="$temp/target" cargo build --release --locked ${CARGO_OFFLINE:+--offline}
+)
 (
   cd "$temp/target/release"
-  printf '%s\n' '756619cb3ef287834c110dc021591a63cfa370a7479ccf8eea14327fa81cb66e  abyss-provenance-core' '46abc7efe15d7d1db0a733302a0209002cc2acba23a69235915e2b4d98c0d71e  libabyss_provenance_core.so' | sha256sum -c -
+  printf '%s\n' 'cabd9b7dc7b3760a93cb26ae91a4c6ae1fff33854e5c57cb04855f3f134844fe  abyss-provenance-core' '182c97c89aec42611ed28888998eee6b264986fd340672a483de0a201917b310  libabyss_provenance_core.so' | sha256sum -c -
 )
 mkdir -p "$out"
 install -m755 "$temp/target/release/abyss-provenance-core" "$temp/target/release/libabyss_provenance_core.so" "$out/"

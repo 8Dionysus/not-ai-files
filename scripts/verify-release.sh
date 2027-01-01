@@ -30,7 +30,7 @@ PYAPK
   printf 'APK %s/%s; existing signer and offline permissions verified.\n' "$v" "$code"
   ;;
 fedora)
-  python3 "$base/scripts/verify-fedora.py" "$file" "$(python3 "$base/scripts/versions.py" fedora)"
+  python3 -E "$base/scripts/verify-fedora.py" "$file" "$(python3 "$base/scripts/versions.py" fedora)"
   ;;
 *) echo "Unknown platform" >&2;exit 2;;
 esac

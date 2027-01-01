@@ -60,7 +60,7 @@ sidecars are reported independently, not combined into a misleading verdict.
 The bounded check is background-only, maximum 350 MiB for source and 4 MiB
 for each portable sidecar; embedded verifier's narrower bound applies.
 
-Package includes the exact vetted core release CLI and shared library, with
+Package rebuilds the pinned core 0.2.0 source with private-path remapping and exact output hashes, with
 their SHA-256 recorded in `PROVENANCE-CORE-RECEIPT.json`. Local package build:
 
 ```sh

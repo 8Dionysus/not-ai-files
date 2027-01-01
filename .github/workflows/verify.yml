@@ -47,4 +47,4 @@ jobs:
         run: |
           python3 scripts/versions.py android android-code fedora
           bash -n scripts/build-release.sh scripts/verify-release.sh
-          sh -n fedora/package.sh
+          bash -n fedora/package.sh scripts/rebuild-core.sh
