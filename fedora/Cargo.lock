@@ -108,7 +108,9 @@ version = "0.4.0"
 dependencies = [
  "abyss-metrics",
  "anyhow",
+ "libc",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "walkdir",
