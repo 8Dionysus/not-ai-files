@@ -8,6 +8,7 @@ use std::{cell::{Cell,RefCell},ffi::{c_char,c_void,CStr,CString,OsString},
     fs::{self,OpenOptions},io::{self,Read,Write,Seek,SeekFrom},ptr,thread,sync::mpsc,
     time::{SystemTime,UNIX_EPOCH},collections::{HashMap,HashSet}};
 #[path="gtk_native/preview.rs"]mod preview;
+#[path="gtk_native/tree_copy.rs"]mod tree_copy;
 type P=*mut c_void;
 const NONE:P=ptr::null_mut();
 const GTK_INVALID:u32=u32::MAX;
@@ -214,7 +215,7 @@ fn files_value(paths:&[PathBuf])->Option<GValue>{unsafe{
 unsafe extern "C" fn drag_prepare(_:P,_:f64,_:f64,p:P)->P{
  let d=unsafe{&*p.cast::<DragData>()};let s=state(d.state);let i=unsafe{gtk_list_item_get_position(d.item)} as usize;
  let e=s.visible.borrow().get(i).cloned();let Some(path)=e.and_then(|e|decode_path(&e))else{return NONE};
- if !path.symlink_metadata().is_ok_and(|m|m.is_file()){return NONE}
+ if !path.symlink_metadata().is_ok_and(|m|m.is_file()||m.is_dir()){return NONE}
  let Some(mut value)=files_value(&[path])else{return NONE};unsafe{let provider=gdk_content_provider_new_for_value(&value);g_value_unset(&mut value);provider}
 }
 fn target_for(s:&State,x:f64,y:f64)->Option<PathBuf>{
@@ -228,7 +229,7 @@ fn drop_paths(s:&State,paths:Vec<PathBuf>,dest:PathBuf)->bool{
  if s.busy.get()||s.transfer_busy.get()||paths.is_empty()||paths.len()>32{return false}
  let mut names=HashSet::new();for path in &paths{
   let Some(n)=path.file_name()else{return false};
-  if !names.insert(n.to_owned())||!path.symlink_metadata().is_ok_and(|m|m.is_file())||dest.join(n).symlink_metadata().is_ok(){s.status("Перетаскивание: только обычные файлы без перезаписи");return false}
+  if !names.insert(n.to_owned())||!path.symlink_metadata().is_ok_and(|m|m.is_file()||m.is_dir())||dest.join(n).symlink_metadata().is_ok(){s.status("Перетаскивание: обычные файлы и папки без перезаписи");return false}
  }
  s.operation(move||{let total=paths.len();let mut copied=0;for path in paths{let dst=dest.join(path.file_name().unwrap());if let Err(e)=safe_copy(&path,&dst){return Err(io::Error::other(format!("Скопировано {copied}/{total}: {e}")))}copied+=1;}Ok(format!("Скопировано {copied}/{total} · оригиналы сохранены"))});true
 }
@@ -299,11 +300,11 @@ fn file_stamp(m:&fs::Metadata)->(u64,u64,u64,i64,i64,i64,i64){(m.dev(),m.ino(),m
 fn object_stamp(m:&fs::Metadata)->(u64,u64,u64,i64,i64){(m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec())}
 fn unique_temp(prefix:&str)->String{format!("{prefix}-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos())}
 fn copy_to(from:&mut fs::File,before:&fs::Metadata,dest:&Path)->io::Result<fs::File>{
- use rustix::fs::{open,openat,linkat,unlinkat,renameat_with,AtFlags,OFlags,RenameFlags,Mode as Perm};
+ use rustix::fs::{openat,linkat,unlinkat,renameat_with,AtFlags,OFlags,RenameFlags,Mode as Perm};
  if !before.is_file(){return Err(io::Error::other("Копировать можно только обычные файлы"))}
  let parent=dest.parent().ok_or_else(||io::Error::other("Нет папки назначения"))?;
  let filename=dest.file_name().ok_or_else(||io::Error::other("Нет имени назначения"))?;
- let dir=open(parent,OFlags::DIRECTORY|OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Perm::empty())?;
+ let dir=tree_copy::open_dir(parent)?;
  let temp=unique_temp(".notai-copy");
  let out=openat(&dir,temp.as_str(),OFlags::RDWR|OFlags::CREATE|OFlags::EXCL|OFlags::CLOEXEC,Perm::from_raw_mode(0o600))?;
  let mut out=fs::File::from(out);
@@ -322,8 +323,20 @@ fn copy_to(from:&mut fs::File,before:&fs::Metadata,dest:&Path)->io::Result<fs::F
  let _=unlinkat(&dir,temp.as_str(),AtFlags::empty());result.map(|_|out)
 }
 fn safe_copy(src:&Path,dest:&Path)->io::Result<()>{
- let mut from=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(src)?;
- let before=from.metadata()?;copy_to(&mut from,&before,dest).map(|_|())
+ use rustix::fs::{openat,statat,AtFlags,Mode};
+ let parent=tree_copy::open_dir(src.parent().ok_or_else(||io::Error::other("Нет исходной папки"))?)?;
+ let name=src.file_name().ok_or_else(||io::Error::other("Нет исходного имени"))?;
+ let st=statat(&parent,name,AtFlags::SYMLINK_NOFOLLOW)?;
+ let kind=st.st_mode&libc::S_IFMT;
+ if kind!=libc::S_IFREG&&kind!=libc::S_IFDIR{return Err(io::Error::other("Ссылки и специальные файлы не копируются"))}
+ let mut from=fs::File::from(openat(&parent,name,tree_copy::FILE_FLAGS,Mode::empty())?);
+ let before=from.metadata()?;
+ if before.ino()!=st.st_ino as u64||before.dev()!=st.st_dev as u64{return Err(io::Error::other("Исходный объект изменился"))}
+ if before.is_dir(){
+  let dir=tree_copy::open_dir(dest.parent().ok_or_else(||io::Error::other("Нет папки назначения"))?)?;
+  return tree_copy::copy_tree(&from,&dir,dest.file_name().ok_or_else(||io::Error::other("Нет имени назначения"))?);
+ }
+ copy_to(&mut from,&before,dest).map(|_|())
 }
 fn same_bytes(left:&mut fs::File,right:&mut fs::File,len:u64)->io::Result<bool>{
  left.seek(SeekFrom::Start(0))?;right.seek(SeekFrom::Start(0))?;
@@ -332,13 +345,16 @@ fn same_bytes(left:&mut fs::File,right:&mut fs::File,len:u64)->io::Result<bool>{
  Ok(true)
 }
 fn no_clobber_move(src:&Path,dst:&Path)->io::Result<()>{
- use rustix::fs::{renameat_with,RenameFlags,CWD,open,openat,mkdirat,unlinkat,OFlags,AtFlags,Mode as Perm};
- match renameat_with(CWD,src,CWD,dst,RenameFlags::NOREPLACE){Ok(())=>return Ok(()),Err(e) if e.raw_os_error()==libc::EXDEV=>{},Err(e)=>return Err(e.into())}
+ use rustix::fs::{renameat_with,RenameFlags,openat,mkdirat,unlinkat,OFlags,AtFlags,Mode as Perm};
  let parent=src.parent().ok_or_else(||io::Error::other("Нет исходной папки"))?;
  let name=src.file_name().ok_or_else(||io::Error::other("Нет исходного имени"))?;
- let dir=open(parent,OFlags::DIRECTORY|OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Perm::empty())?;
+ let dir=tree_copy::open_dir(parent)?;
+ let dest_dir=tree_copy::open_dir(dst.parent().ok_or_else(||io::Error::other("Нет папки назначения"))?)?;
+ let dest_name=dst.file_name().ok_or_else(||io::Error::other("Нет имени назначения"))?;
+ match renameat_with(&dir,name,&dest_dir,dest_name,RenameFlags::NOREPLACE){Ok(())=>return Ok(()),Err(e) if e.raw_os_error()==libc::EXDEV=>{},Err(e)=>return Err(e.into())}
  let source=openat(&dir,name,OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,Perm::empty())?;
  let mut source=fs::File::from(source);let before=source.metadata()?;
+ if before.is_dir(){return Err(io::Error::other("Перемещение папок между дисками не выполняется: скопируйте папку и проверьте копию, затем уберите исходную в корзину вручную."))}
  let mut dest=copy_to(&mut source,&before,dst)?;
  // The destination is complete and fsynced. Never unlink an arbitrary name:
  // re-open the original entry and verify its identity before quarantining it
@@ -372,8 +388,8 @@ fn no_clobber_move(src:&Path,dst:&Path)->io::Result<()>{
  }
  Err(io::Error::other(format!("Копия создана; исходный объект сохранён в {}",parent.join(q).join("source").display())))
 }
-unsafe extern "C" fn copy(_:P,p:P){let s=state(p);if let Some(path)=s.selected().and_then(|e|decode_path(&e)){*s.clip.borrow_mut()=Some(Clip{path,cut:false});s.status("Выбран файл для копирования")}}
-unsafe extern "C" fn cut(_:P,p:P){let s=state(p);if let Some(path)=s.selected().and_then(|e|decode_path(&e)){*s.clip.borrow_mut()=Some(Clip{path,cut:true});s.status("Выбран файл для перемещения")}}
+unsafe extern "C" fn copy(_:P,p:P){let s=state(p);if let Some(path)=s.selected().and_then(|e|decode_path(&e)){*s.clip.borrow_mut()=Some(Clip{path,cut:false});s.status("Выбран объект для копирования")}}
+unsafe extern "C" fn cut(_:P,p:P){let s=state(p);if let Some(path)=s.selected().and_then(|e|decode_path(&e)){*s.clip.borrow_mut()=Some(Clip{path,cut:true});s.status("Выбран объект для перемещения")}}
 unsafe extern "C" fn paste(_:P,p:P){let s=state(p);let Some(clip)=s.clip.borrow().clone()else{return};let Some(dir)=s.selected_folder()else{return};let Some(name)=clip.path.file_name()else{return};let dst=dir.join(name);s.operation(move||{if clip.cut{no_clobber_move(&clip.path,&dst)?;Ok("Перемещено без перезаписи".into())}else{safe_copy(&clip.path,&dst)?;Ok("Скопировано без перезаписи".into())}})}
 #[derive(Clone)]enum DialogOp{Mkdir(PathBuf),Rename(PathBuf),Trash(PathBuf)}
 struct Dialog{state:P,entry:P,op:DialogOp}
@@ -480,6 +496,24 @@ mod tests {
   if fs::DirBuilder::new().mode(0o700).create(&b).is_err(){return}
   let _gb=Guard(b.clone());
   if a.metadata().unwrap().dev()==b.metadata().unwrap().dev(){return}
+  // Nested regular/empty folders, binary content and same-FS folder rename.
+  fs::create_dir_all(a.join("tree/nested/empty")).unwrap();
+  fs::write(a.join("tree/nested/data"),[0,255,17]).unwrap();
+  safe_copy(&a.join("tree"),&b.join("tree")).unwrap();
+  assert_eq!(fs::read(b.join("tree/nested/data")).unwrap(),[0,255,17]);
+  assert!(b.join("tree/nested/empty").is_dir());
+  assert!(safe_copy(&a.join("tree"),&b.join("tree")).is_err());
+  assert!(safe_copy(&a.join("tree"),&a.join("tree/nested/recursive")).is_err());
+  assert!(no_clobber_move(&a.join("tree"),&b.join("tree-cut")).is_err());
+  assert!(a.join("tree/nested/data").is_file());
+  assert!(!b.join("tree-cut").exists());
+  no_clobber_move(&a.join("tree"),&a.join("renamed")).unwrap();
+  fs::create_dir(a.join("linked")).unwrap();
+  std::os::unix::fs::symlink(a.join("renamed"),a.join("linked/link")).unwrap();
+  assert!(safe_copy(&a.join("linked"),&b.join("linked")).is_err());
+  assert!(!b.join("linked").exists());
+  assert_eq!(fs::read(a.join("renamed/nested/data")).unwrap(),[0,255,17]);
+  assert!(!fs::read_dir(&b).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".notai-tree")));
   fs::write(a.join("moved"),b"fixture moved").unwrap();
   no_clobber_move(&a.join("moved"),&b.join("moved")).unwrap();
   assert!(!a.join("moved").exists());
@@ -487,6 +521,6 @@ mod tests {
   fs::write(a.join("conflict"),b"source").unwrap();fs::write(b.join("conflict"),b"existing").unwrap();
   assert!(no_clobber_move(&a.join("conflict"),&b.join("conflict")).is_err());
   assert_eq!(fs::read(a.join("conflict")).unwrap(),b"source");assert_eq!(fs::read(b.join("conflict")).unwrap(),b"existing");
-  assert_eq!(fs::read_dir(&a).unwrap().count(),1);assert_eq!(fs::read_dir(&b).unwrap().count(),2);
+  assert_eq!(fs::read_dir(&a).unwrap().count(),3);assert_eq!(fs::read_dir(&b).unwrap().count(),3);
  }
 }

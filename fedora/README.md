@@ -1,4 +1,4 @@
-# (not)AI Files — Fedora 0.5.0
+# (not)AI Files — Fedora 0.5.1
 
 Native Rust/GTK4 local file explorer for Fedora x86_64 (GTK 4.24 tested).
 No Python, PyGObject or Pillow runtime. Unpack the archive and run `./launch`.
@@ -15,13 +15,17 @@ through the same ELF as the app.
   bounded regular-file reads, and icon fallback. Custom icon/preview paths
   and version badge come only from the pinned provenance ABI and are reopened
   with safe relative path traversal; no HTML execution.
-- Native copy-only drag/drop up to 32 ordinary local files. No replacement;
+- Native copy-only drag/drop up to 32 ordinary local files or folders. No replacement;
   originals retained. Explicit clipboard cut moves regular files across
   filesystems through complete verified copy and private quarantine; if
   source/destination changes or removal cannot be proven safe, retain source
   (report its preserved location if a concurrent name blocks restoration).
-  Same-FS rename/move uses atomic no-replace. Recursive directory copy and
-  cross-filesystem directory move are not implemented. System trash requires
+  Same-FS rename/move uses atomic no-replace. Recursive copy traverses
+  ordinary files and folders without following symlinks, stages a private copy,
+  and publishes only a complete tree with atomic no-replace. Nested mount
+  points and special files are refused. Copies use private permissions; not a
+  metadata-preserving archival snapshot. Cross-filesystem directory move is
+  refused explicitly: copy, check the destination and manually trash source. System trash requires
   confirmation; no permanent-delete action.
 - Explicit selected-file provenance verifier supports a one-time public PEM
   trust anchor picker. A valid but unanchored signature does not imply origin
