@@ -5,7 +5,7 @@ use notai_files::{self as core,Entry};
 use serde::{Serialize,Deserialize};
 use std::{cell::{Cell,RefCell},ffi::{c_char,c_void,CStr,CString,OsString},
     path::{Path,PathBuf},os::unix::{ffi::{OsStrExt,OsStringExt},fs::{OpenOptionsExt,DirBuilderExt,MetadataExt}},
-    fs::{self,OpenOptions},io::{self,Read,Write},ptr,thread,sync::mpsc,
+    fs::{self,OpenOptions},io::{self,Read,Write,Seek,SeekFrom},ptr,thread,sync::mpsc,
     time::{SystemTime,UNIX_EPOCH},collections::{HashMap,HashSet}};
 #[path="gtk_native/preview.rs"]mod preview;
 type P=*mut c_void;
@@ -90,6 +90,11 @@ unsafe extern "C"{
  fn gtk_dialog_new()->P;
  fn gtk_dialog_add_button(d:P,s:*const c_char,response:i32)->P;
  fn gtk_dialog_get_content_area(d:P)->P;
+ fn gtk_label_set_wrap(l:P,v:i32);
+ fn gtk_file_chooser_native_new(title:*const c_char,parent:P,action:i32,accept:*const c_char,cancel:*const c_char)->P;
+ fn gtk_native_dialog_show(dialog:P);
+ fn gtk_native_dialog_destroy(dialog:P);
+ fn gtk_file_chooser_get_file(chooser:P)->P;
 }
 #[link(name="gio-2.0")]
 unsafe extern "C"{
@@ -145,7 +150,7 @@ struct Bound{path:PathBuf,kind:String,row:P,img:P,badge:P,loaded:bool}
 struct FileListGuard(*mut GSList);
 impl Drop for FileListGuard{fn drop(&mut self){unsafe{g_slist_free(self.0)}}}
 struct State{
- app:P,win:Cell<P>,list:Cell<P>,drop_target:Cell<P>,model:Cell<P>,selection:Cell<P>,location:Cell<P>,search:Cell<P>,status:Cell<P>,
+ app:P,initial_folder:Option<PathBuf>,win:Cell<P>,list:Cell<P>,drop_target:Cell<P>,model:Cell<P>,selection:Cell<P>,location:Cell<P>,search:Cell<P>,status:Cell<P>,
  mode:RefCell<Mode>,rows:RefCell<Vec<Entry>>,visible:RefCell<Vec<Entry>>,settings:RefCell<Settings>,clip:RefCell<Option<Clip>>,
  generation:Cell<u64>,timer:Cell<u32>,
  bound:RefCell<HashMap<usize,Bound>>,cache:RefCell<HashMap<PathBuf,preview::Preview>>,pending:RefCell<HashSet<PathBuf>>,preview_tx:mpsc::SyncSender<preview::Job>,preview_rx:mpsc::Receiver<preview::ResultItem>,tx:mpsc::Sender<Reply>,rx:mpsc::Receiver<Reply>,busy:Cell<bool>,transfer_busy:Cell<bool>,ignore_search:Cell<bool>,qa_stage:Cell<u8>,
@@ -288,25 +293,84 @@ unsafe extern "C" fn tick(p:P)->i32{let s=state(p);
  }
  1
 }
-// File operations deliberately refuse replacement. Full parity (recursive
-// directory copy, cross-device moves and DnD) remains separate.
+// Local file operations refuse replacement, including across filesystems.
 fn name_ok(s:&str)->bool{!s.is_empty()&&s!="."&&s!=".."&&!s.contains('/')&&!s.contains('\0')}
-fn no_clobber_move(src:&Path,dst:&Path)->io::Result<()>{
- use rustix::fs::{renameat_with,RenameFlags,CWD};
- renameat_with(CWD,src,CWD,dst,RenameFlags::NOREPLACE).map_err(Into::into)
-}
-fn safe_copy(src:&Path,dest:&Path)->io::Result<()>{
- use rustix::fs::{open,openat,linkat,unlinkat,AtFlags,OFlags,Mode as Perm};
- let mut from=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(src)?;
- let before=from.metadata()?;if !before.is_file(){return Err(io::Error::other("Копировать можно только обычные файлы"))}
+fn file_stamp(m:&fs::Metadata)->(u64,u64,u64,i64,i64,i64,i64){(m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())}
+fn object_stamp(m:&fs::Metadata)->(u64,u64,u64,i64,i64){(m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec())}
+fn unique_temp(prefix:&str)->String{format!("{prefix}-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos())}
+fn copy_to(from:&mut fs::File,before:&fs::Metadata,dest:&Path)->io::Result<fs::File>{
+ use rustix::fs::{open,openat,linkat,unlinkat,renameat_with,AtFlags,OFlags,RenameFlags,Mode as Perm};
+ if !before.is_file(){return Err(io::Error::other("Копировать можно только обычные файлы"))}
  let parent=dest.parent().ok_or_else(||io::Error::other("Нет папки назначения"))?;
  let filename=dest.file_name().ok_or_else(||io::Error::other("Нет имени назначения"))?;
- // Pin a real directory; commit to its file descriptor without clobbering.
- let fd=open(parent,OFlags::DIRECTORY|OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Perm::empty())?;
- let temp=format!(".notai-copy-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
- let out=openat(&fd,temp.as_str(),OFlags::WRONLY|OFlags::CREATE|OFlags::EXCL|OFlags::CLOEXEC,Perm::from_raw_mode(0o600))?;
+ let dir=open(parent,OFlags::DIRECTORY|OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Perm::empty())?;
+ let temp=unique_temp(".notai-copy");
+ let out=openat(&dir,temp.as_str(),OFlags::RDWR|OFlags::CREATE|OFlags::EXCL|OFlags::CLOEXEC,Perm::from_raw_mode(0o600))?;
  let mut out=fs::File::from(out);
- let r=(||{let n=io::copy(&mut (&mut from).take(before.len()),&mut out)?;let after=from.metadata()?;if n!=before.len()||after.len()!=before.len()||after.mtime_nsec()!=before.mtime_nsec()||after.mtime()!=before.mtime()||after.ctime_nsec()!=before.ctime_nsec()||after.ctime()!=before.ctime(){return Err(io::Error::other("Исходный файл изменился"))}out.sync_all()?;linkat(&fd,temp.as_str(),&fd,filename,AtFlags::empty())?;Ok(())})();drop(out);let _=unlinkat(&fd,temp.as_str(),AtFlags::empty());r
+ let result=(||{
+  let n=io::copy(&mut (&mut *from).take(before.len()),&mut out)?;
+  if n!=before.len()||file_stamp(before)!=file_stamp(&from.metadata()?){return Err(io::Error::other("Исходный файл изменился"))}
+  out.sync_all()?;
+  // Prefer atomic no-replace rename, also useful on FAT/exFAT; hard-link
+  // fallback is equally no-clobber where the rename flag is unsupported.
+  if let Err(e)=renameat_with(&dir,temp.as_str(),&dir,filename,RenameFlags::NOREPLACE){
+   if !matches!(e.raw_os_error(),libc::EINVAL|libc::ENOSYS|libc::EOPNOTSUPP){return Err(e.into())}
+   linkat(&dir,temp.as_str(),&dir,filename,AtFlags::empty())?;
+  }
+  rustix::fs::fsync(&dir)?;Ok(())
+ })();
+ let _=unlinkat(&dir,temp.as_str(),AtFlags::empty());result.map(|_|out)
+}
+fn safe_copy(src:&Path,dest:&Path)->io::Result<()>{
+ let mut from=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(src)?;
+ let before=from.metadata()?;copy_to(&mut from,&before,dest).map(|_|())
+}
+fn same_bytes(left:&mut fs::File,right:&mut fs::File,len:u64)->io::Result<bool>{
+ left.seek(SeekFrom::Start(0))?;right.seek(SeekFrom::Start(0))?;
+ let mut a=[0u8;65536];let mut b=[0u8;65536];let mut remaining=len;
+ while remaining>0{let n=remaining.min(a.len() as u64) as usize;left.read_exact(&mut a[..n])?;right.read_exact(&mut b[..n])?;if a[..n]!=b[..n]{return Ok(false)}remaining-=n as u64}
+ Ok(true)
+}
+fn no_clobber_move(src:&Path,dst:&Path)->io::Result<()>{
+ use rustix::fs::{renameat_with,RenameFlags,CWD,open,openat,mkdirat,unlinkat,OFlags,AtFlags,Mode as Perm};
+ match renameat_with(CWD,src,CWD,dst,RenameFlags::NOREPLACE){Ok(())=>return Ok(()),Err(e) if e.raw_os_error()==libc::EXDEV=>{},Err(e)=>return Err(e.into())}
+ let parent=src.parent().ok_or_else(||io::Error::other("Нет исходной папки"))?;
+ let name=src.file_name().ok_or_else(||io::Error::other("Нет исходного имени"))?;
+ let dir=open(parent,OFlags::DIRECTORY|OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Perm::empty())?;
+ let source=openat(&dir,name,OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,Perm::empty())?;
+ let mut source=fs::File::from(source);let before=source.metadata()?;
+ let mut dest=copy_to(&mut source,&before,dst)?;
+ // The destination is complete and fsynced. Never unlink an arbitrary name:
+ // re-open the original entry and verify its identity before quarantining it
+ // in our private same-FS directory. If recheck fails, keep both files.
+ let current=fs::File::from(openat(&dir,name,OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,Perm::empty())?);
+ if file_stamp(&current.metadata()?)!=file_stamp(&before){return Err(io::Error::other("Копия создана; исходник изменился и сохранён"))}
+ let q=unique_temp(".notai-move");
+ mkdirat(&dir,q.as_str(),Perm::from_raw_mode(0o700))?;
+ let quarantine=match openat(&dir,q.as_str(),OFlags::DIRECTORY|OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Perm::empty()){Ok(fd)=>fd,Err(e)=>{let _=unlinkat(&dir,q.as_str(),AtFlags::REMOVEDIR);return Err(e.into())}};
+ if let Err(e)=renameat_with(&dir,name,&quarantine,"source",RenameFlags::NOREPLACE){let _=unlinkat(&dir,q.as_str(),AtFlags::REMOVEDIR);return Err(e.into())}
+ let check=(||->io::Result<bool>{
+  let mut pinned=fs::File::from(openat(&quarantine,"source",OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,Perm::empty())?);
+  let qm=pinned.metadata()?;let dm=dest.metadata()?;
+  if object_stamp(&qm)!=object_stamp(&before)||dm.len()!=before.len()||!same_bytes(&mut pinned,&mut dest,before.len())?{return Ok(false)}
+  // Rename changes ctime; compare original object identity/mtime, and
+  // require full timestamps to stay constant across the content recheck.
+  if file_stamp(&qm)!=file_stamp(&pinned.metadata()?)||file_stamp(&dm)!=file_stamp(&dest.metadata()?){return Ok(false)}
+  let current=fs::File::from(openat(&quarantine,"source",OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,Perm::empty())?);
+  if file_stamp(&current.metadata()?)!=file_stamp(&qm){return Ok(false)}
+  // The published destination name must still denote the verified bytes,
+  // not an unlinked/replaced inode held open only by this process.
+  let dest_current=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(dst)?;
+  if file_stamp(&dest_current.metadata()?)!=file_stamp(&dm){return Ok(false)}
+  unlinkat(&quarantine,"source",AtFlags::empty())?;Ok(true)
+ })();
+ if matches!(check,Ok(true)){let _=unlinkat(&dir,q.as_str(),AtFlags::REMOVEDIR);return Ok(())}
+ // Restore without replacing a concurrently created source name. If the
+ // original name was reused, preserve the quarantined file and show where.
+ if renameat_with(&quarantine,"source",&dir,name,RenameFlags::NOREPLACE).is_ok(){
+  let _=unlinkat(&dir,q.as_str(),AtFlags::REMOVEDIR);return Err(io::Error::other("Копия создана; исходный файл изменился и сохранён"))
+ }
+ Err(io::Error::other(format!("Копия создана; исходный объект сохранён в {}",parent.join(q).join("source").display())))
 }
 unsafe extern "C" fn copy(_:P,p:P){let s=state(p);if let Some(path)=s.selected().and_then(|e|decode_path(&e)){*s.clip.borrow_mut()=Some(Clip{path,cut:false});s.status("Выбран файл для копирования")}}
 unsafe extern "C" fn cut(_:P,p:P){let s=state(p);if let Some(path)=s.selected().and_then(|e|decode_path(&e)){*s.clip.borrow_mut()=Some(Clip{path,cut:true});s.status("Выбран файл для перемещения")}}
@@ -332,15 +396,27 @@ unsafe extern "C" fn mkdir(_:P,p:P){let s=state(p);if let Some(dir)=s.selected_f
 unsafe extern "C" fn rename(_:P,p:P){let s=state(p);if let Some(e)=s.selected(){if let Some(path)=decode_path(&e){dialog(s,DialogOp::Rename(path),"Переименовать",&e.name)}}}
 unsafe extern "C" fn trash(_:P,p:P){let s=state(p);if let Some(e)=s.selected(){if let Some(path)=decode_path(&e){dialog(s,DialogOp::Trash(path),"В корзину","")}}}
 unsafe extern "C" fn close_info(d:P,_:i32,_:P){unsafe{gtk_window_destroy(d)}}
-fn info_dialog(s:&State,msg:&str){unsafe{let d=gtk_dialog_new();gtk_window_set_title(d,c("Происхождение").as_ptr());gtk_window_set_default_size(d,520,280);gtk_window_set_transient_for(d,s.win.get());gtk_window_set_modal(d,1);let content=gtk_dialog_get_content_area(d);gtk_box_append(content,label(msg));gtk_dialog_add_button(d,c("Закрыть").as_ptr(),-6);connect(d,"response",close_info as P,NONE);gtk_window_present(d);}}
-unsafe extern "C" fn provenance(_:P,p:P){let s=state(p);let Some(path)=s.selected().and_then(|e|decode_path(&e))else{return};let g=s.generation.get();let tx=s.tx.clone();s.status("Проверка происхождения выбранного файла…");thread::spawn(move||{let r=preview::inspect_selected(&path).map_err(|e|e.to_string());let _=tx.send(Reply{generation:g,action:Action::Info(r)});});}
+fn info_dialog(s:&State,msg:&str){unsafe{let d=gtk_dialog_new();gtk_window_set_title(d,c("Происхождение").as_ptr());gtk_window_set_default_size(d,520,280);gtk_window_set_transient_for(d,s.win.get());gtk_window_set_modal(d,1);let content=gtk_dialog_get_content_area(d);let l=label(msg);gtk_label_set_wrap(l,1);gtk_box_append(content,l);gtk_dialog_add_button(d,c("Закрыть").as_ptr(),-6);connect(d,"response",close_info as P,NONE);gtk_window_present(d);}}
+fn run_provenance(s:&State,path:PathBuf,anchor:Option<PathBuf>){
+ let g=s.generation.get();let tx=s.tx.clone();s.status("Проверка происхождения выбранного файла…");thread::spawn(move||{let r=preview::inspect_selected(&path,anchor.as_deref()).map_err(|e|e.to_string());let _=tx.send(Reply{generation:g,action:Action::Info(r)});});
+}
+struct KeyChoice{state:P,path:PathBuf}
+unsafe extern "C" fn key_choice_drop(p:P,_:P){unsafe{drop(Box::from_raw(p.cast::<KeyChoice>()))}}
+unsafe extern "C" fn key_chosen(d:P,response:i32,p:P){let data=unsafe{&*p.cast::<KeyChoice>()};let s=state(data.state);let path=data.path.clone();
+ let anchor=if response==-3{unsafe{let f=gtk_file_chooser_get_file(d);if f.is_null(){None}else{let raw=g_file_get_path(f);let a=bytes_path(raw);if !raw.is_null(){g_free(raw.cast())}g_object_unref(f);a}}}else{None};
+ unsafe{gtk_native_dialog_destroy(d);g_object_unref(d)};if let Some(anchor)=anchor{run_provenance(s,path,Some(anchor))}
+}
+unsafe extern "C" fn provenance(_:P,p:P){let s=state(p);let Some(path)=s.selected().and_then(|e|decode_path(&e))else{return};run_provenance(s,path,None)}
+unsafe extern "C" fn provenance_with_key(_:P,p:P){let s=state(p);let Some(path)=s.selected().and_then(|e|decode_path(&e))else{return};
+ unsafe{let d=gtk_file_chooser_native_new(c("Выберите доверенный публичный PEM-ключ").as_ptr(),s.win.get(),0,c("Проверить").as_ptr(),c("Отмена").as_ptr());let data=Box::into_raw(Box::new(KeyChoice{state:p,path})).cast();g_signal_connect_data(d,c("response").as_ptr(),key_chosen as P,data,Some(key_choice_drop),0);gtk_native_dialog_show(d)}
+}
 unsafe extern "C" fn metrics(_:P,p:P){let s=state(p);let v=serde_json::to_value(abyss_metrics::Metrics::default().snapshot(Path::new("/"))).unwrap_or_default();let sys=&v["system"];s.status(&format!("RAM свободно {:.2} ГиБ · диск {:.2} ГиБ",sys["ram_available"].as_u64().unwrap_or_default() as f64/1073741824.,sys["disk_available"].as_u64().unwrap_or_default() as f64/1073741824.))}
 unsafe extern "C" fn close_main(_:P,p:P)->i32{let s=state(p);let timer=s.timer.replace(0);if timer!=0{unsafe{g_source_remove(timer);}}s.win.set(NONE);0}
 unsafe extern "C" fn activate(app:P,p:P){let s=state(p);if !s.win.get().is_null(){unsafe{gtk_window_present(s.win.get())};return}
  unsafe{
  let win=gtk_application_window_new(app);s.win.set(win);connect(win,"close-request",close_main as P,p);gtk_window_set_title(win,c("(not)AI Files").as_ptr());gtk_window_set_default_size(win,920,650);
  let root=gtk_box_new(1,10);for margin in [gtk_widget_set_margin_start,gtk_widget_set_margin_end,gtk_widget_set_margin_top,gtk_widget_set_margin_bottom]{margin(root,12)};gtk_window_set_child(win,root);
- let navrow=gtk_box_new(0,6);button(navrow,"go-up-symbolic","Вверх",up as P,p);button(navrow,"go-home-symbolic","Домой",go_home as P,p);button(navrow,"view-refresh-symbolic","Обновить",refresh as P,p);let loc=gtk_entry_new();gtk_entry_set_placeholder_text(loc,c("Путь к папке").as_ptr());gtk_widget_set_hexpand(loc,1);connect(loc,"activate",go as P,p);s.location.set(loc);gtk_box_append(navrow,loc);button(navrow,"utilities-system-monitor-symbolic","Показатели",metrics as P,p);button(navrow,"document-properties-symbolic","Происхождение выбранного файла",provenance as P,p);gtk_box_append(root,navrow);
+ let navrow=gtk_box_new(0,6);button(navrow,"go-up-symbolic","Вверх",up as P,p);button(navrow,"go-home-symbolic","Домой",go_home as P,p);button(navrow,"view-refresh-symbolic","Обновить",refresh as P,p);let loc=gtk_entry_new();gtk_entry_set_placeholder_text(loc,c("Путь к папке").as_ptr());gtk_widget_set_hexpand(loc,1);connect(loc,"activate",go as P,p);s.location.set(loc);gtk_box_append(navrow,loc);button(navrow,"utilities-system-monitor-symbolic","Показатели",metrics as P,p);button(navrow,"document-properties-symbolic","Происхождение выбранного файла",provenance as P,p);button(navrow,"dialog-password-symbolic","Проверить с выбранным публичным PEM-ключом",provenance_with_key as P,p);gtk_box_append(root,navrow);
  let status=label("Локальная файловая система");gtk_widget_add_css_class(status,c("dim-label").as_ptr());s.status.set(status);gtk_box_append(root,status);
  let strip=gtk_box_new(0,6);let search_w=gtk_search_entry_new();gtk_search_entry_set_placeholder_text(search_w,c("Найти здесь").as_ptr());gtk_widget_set_hexpand(search_w,1);s.search.set(search_w);connect(search_w,"search-changed",search as P,p);gtk_box_append(strip,search_w);
  let labels=[c("Свежесть"),c("Алфавит"),c("Тип + алфавит")];let values=[labels[0].as_ptr(),labels[1].as_ptr(),labels[2].as_ptr(),ptr::null()];let sort=gtk_drop_down_new_from_strings(values.as_ptr());gtk_drop_down_set_selected(sort,match s.sort().as_str(){"name"=>1,"type"=>2,_=>0});connect(sort,"notify::selected",sort_changed as P,p);gtk_box_append(strip,sort);gtk_box_append(root,strip);
@@ -352,7 +428,7 @@ unsafe extern "C" fn activate(app:P,p:P){let s=state(p);if !s.win.get().is_null(
  let model=gtk_string_list_new(ptr::null());s.model.set(model);let selection=gtk_single_selection_new(model);s.selection.set(selection);gtk_single_selection_set_autoselect(selection,0);gtk_single_selection_set_can_unselect(selection,1);let factory=gtk_signal_list_item_factory_new();connect(factory,"setup",setup as P,p);connect(factory,"bind",bind as P,p);connect(factory,"unbind",unbind as P,p);connect(factory,"teardown",unbind as P,p);let list=gtk_list_view_new(selection,factory);s.list.set(list);connect(list,"activate",activated as P,p);let drop=gtk_drop_target_new(gdk_file_list_get_type(),1);s.drop_target.set(drop);connect(drop,"drop",drop_files as P,p);gtk_widget_add_controller(list,drop);let scroll=gtk_scrolled_window_new();gtk_scrolled_window_set_child(scroll,list);gtk_paned_set_end_child(pane,scroll);
  let bar=gtk_box_new(0,6);for (icon,tip,action) in [("folder-new-symbolic","Новая папка",mkdir as P),("edit-copy-symbolic","Копировать",copy as P),("edit-cut-symbolic","Переместить",cut as P),("edit-paste-symbolic","Вставить",paste as P),("document-edit-symbolic","Переименовать",rename as P),("user-trash-symbolic","В корзину",trash as P),("starred-symbolic","Избранное",fav as P)]{button(bar,icon,tip,action,p)}gtk_box_append(root,bar);
  s.timer.set(g_timeout_add(20,tick,p));
- if s.settings.borrow().start=="recent"{s.category("all",false,true)}else{s.overview()}gtk_window_present(win);
+ if let Some(path)=s.initial_folder.clone(){s.folder(path)}else if s.settings.borrow().start=="recent"{s.category("all",false,true)}else{s.overview()}gtk_window_present(win);
  // Explicit synthetic smoke mode only compiled into debug builds.
  #[cfg(debug_assertions)] if let Some(path)=std::env::var_os("NOTAI_NATIVE_QA_FOLDER"){s.folder(PathBuf::from(path));g_timeout_add(50,qa,p);}
  }
@@ -380,11 +456,37 @@ unsafe extern "C" fn qa(p:P)->i32{let s=state(p);if s.busy.get(){return 1}if uns
  }
  println!("NATIVE GTK mapped: {n} rows; in-process Rust, virtualized GTK ListView; {} bound rows",s.bound.borrow().len());unsafe{gtk_window_destroy(s.win.get());g_application_quit(s.app)};0}
 fn main(){
- let args=std::env::args_os().skip(1).collect::<Vec<_>>();if !args.is_empty(){if let Err(e)=core::cli(args){eprintln!("{e}");std::process::exit(1)}return}
+ let args=std::env::args_os().skip(1).collect::<Vec<_>>();if args.len()==1&&args[0]=="--version"{println!("{}",env!("CARGO_PKG_VERSION"));return}let initial_folder=if args.len()==2&&args[0]=="--open"{Some(PathBuf::from(&args[1]))}else if !args.is_empty(){if let Err(e)=core::cli(args){eprintln!("{e}");std::process::exit(1)}return}else{None};
  unsafe{
  let app=gtk_application_new(c("org.abyss.NotAIFiles.Native").as_ptr(),32);
  let settings=fs::read(core::state().join("settings.json")).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
- let(tx,rx)=mpsc::channel();let(preview_tx,preview_rx)=preview::workers();let boxed=Box::new(State{app,win:Cell::new(NONE),list:Cell::new(NONE),drop_target:Cell::new(NONE),model:Cell::new(NONE),selection:Cell::new(NONE),location:Cell::new(NONE),search:Cell::new(NONE),status:Cell::new(NONE),mode:RefCell::new(Mode::Overview),rows:RefCell::new(vec![]),visible:RefCell::new(vec![]),settings:RefCell::new(settings),clip:RefCell::new(None),generation:Cell::new(0),timer:Cell::new(0),bound:RefCell::new(HashMap::new()),cache:RefCell::new(HashMap::new()),pending:RefCell::new(HashSet::new()),preview_tx,preview_rx,tx,rx,busy:Cell::new(false),transfer_busy:Cell::new(false),ignore_search:Cell::new(false),qa_stage:Cell::new(0)});
+ let(tx,rx)=mpsc::channel();let(preview_tx,preview_rx)=preview::workers();let boxed=Box::new(State{app,initial_folder,win:Cell::new(NONE),list:Cell::new(NONE),drop_target:Cell::new(NONE),model:Cell::new(NONE),selection:Cell::new(NONE),location:Cell::new(NONE),search:Cell::new(NONE),status:Cell::new(NONE),mode:RefCell::new(Mode::Overview),rows:RefCell::new(vec![]),visible:RefCell::new(vec![]),settings:RefCell::new(settings),clip:RefCell::new(None),generation:Cell::new(0),timer:Cell::new(0),bound:RefCell::new(HashMap::new()),cache:RefCell::new(HashMap::new()),pending:RefCell::new(HashSet::new()),preview_tx,preview_rx,tx,rx,busy:Cell::new(false),transfer_busy:Cell::new(false),ignore_search:Cell::new(false),qa_stage:Cell::new(0)});
  let p=Box::into_raw(boxed);connect(app,"activate",activate as P,p.cast());let rc=g_application_run(app,0,ptr::null_mut());let timer=(*p).timer.get();if timer!=0{g_source_remove(timer);}g_object_unref(app);drop(Box::from_raw(p));if rc!=0{std::process::exit(rc)}
+ }
+}
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+ #[test]
+ fn cross_filesystem_move_does_not_clobber() {
+  // Fresh private fixtures; no source/destination from the user's folders.
+  struct Guard(PathBuf);
+  impl Drop for Guard{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+  let a=std::env::temp_dir().join(unique_temp("notai-cross-src"));
+  let b=Path::new("/dev/shm").join(unique_temp("notai-cross-dst"));
+  fs::DirBuilder::new().mode(0o700).create(&a).unwrap();
+  let _ga=Guard(a.clone());
+  if fs::DirBuilder::new().mode(0o700).create(&b).is_err(){return}
+  let _gb=Guard(b.clone());
+  if a.metadata().unwrap().dev()==b.metadata().unwrap().dev(){return}
+  fs::write(a.join("moved"),b"fixture moved").unwrap();
+  no_clobber_move(&a.join("moved"),&b.join("moved")).unwrap();
+  assert!(!a.join("moved").exists());
+  assert_eq!(fs::read(b.join("moved")).unwrap(),b"fixture moved");
+  fs::write(a.join("conflict"),b"source").unwrap();fs::write(b.join("conflict"),b"existing").unwrap();
+  assert!(no_clobber_move(&a.join("conflict"),&b.join("conflict")).is_err());
+  assert_eq!(fs::read(a.join("conflict")).unwrap(),b"source");assert_eq!(fs::read(b.join("conflict")).unwrap(),b"existing");
+  assert_eq!(fs::read_dir(&a).unwrap().count(),1);assert_eq!(fs::read_dir(&b).unwrap().count(),2);
  }
 }

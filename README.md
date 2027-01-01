@@ -5,7 +5,7 @@
 | Платформа | Preview | Возможности |
 |---|---|---|
 | Android 14+ / ARM64 | 0.8.2 | Категории, недавние, файловые операции, просмотрщики, иконки артефактов, локальный зашифрованный сейф |
-| Fedora x86_64 / GTK4 | 0.4.0 | Локальная навигация и индекс, файловые операции, метаданные и проверка происхождения |
+| Fedora x86_64 / GTK4 | 0.5.0 | Локальная навигация и индекс, файловые операции, метаданные и проверка происхождения |
 
 [Android](android/README.md) · [Fedora](fedora/README.md) · [Патчноуты и выпуск](RELEASES.md)
 
@@ -15,7 +15,7 @@ Android: JDK 21, Gradle 9.9.4, Android SDK platform 37.2 и build-tools 37.0.0.
 Запустить `gradle -p android/телефон assembleRelease` для unsigned-сборки.
 Подпись для обновления существующего приложения хранится **вне репозитория**.
 
-Fedora: Rust (edition 2024), Cargo, system SQLite, GTK4, PyGObject и Pillow.
+Fedora: Rust (edition 2024), Cargo, system SQLite, GTK4/GIO/GdkPixbuf. Python/PyGObject/Pillow не нужны для запуска.
 `cargo test --manifest-path fedora/Cargo.toml --locked`.
 
 Для подписанных сборок и проверяемого пакета:
@@ -35,7 +35,7 @@ export PROVENANCE_CORE_ARCHIVE=/path/to/abyss-provenance-core-0.2.0-fedora-x86_6
 
 ```sh
 ./scripts/verify-release.sh android dist/notAI-Files-0.8.2-arm64.apk
-./scripts/verify-release.sh fedora dist/notAI-Files-Fedora-0.4.0-x86_64.tar.gz
+./scripts/verify-release.sh fedora dist/notAI-Files-Fedora-0.5.0-x86_64.tar.gz
 ```
 
 Fedora использует точный ABI1 из provenance-core 0.2.0; SHA-256 входного архива

@@ -24,12 +24,17 @@ fi
 target="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
 export CARGO_TARGET_DIR="$target"
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo-home"$'\x1f'"--remap-path-prefix=$HOME=/build-home"$'\x1f'"--remap-path-prefix=$base=/source/files"$'\x1f'"--remap-path-prefix=$target=/build-target"
-cargo build --release --locked ${CARGO_OFFLINE:+--offline}
+cargo build --release --locked --bin gtk_native ${CARGO_OFFLINE:+--offline}
 version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
 mkdir -p "$out"
 pkg="$stage/notAI-Files-Fedora-$version";mkdir "$pkg"
-for f in notai-files-gtk launch artifact_presentation.py provenance_native.py install-user.sh notai-files.desktop notai-files.svg README.md;do cp "$f" "$pkg/$f";done
-install -m755 "$target/release/notai-files" "$pkg/notai-files"
+for f in launch install-user.sh notai-files.desktop notai-files.svg README.md;do cp "$f" "$pkg/$f";done
+install -m755 "$target/release/gtk_native" "$pkg/notai-files-gtk"
+strip --strip-unneeded "$pkg/notai-files-gtk"
+# One native ELF for GTK UI and CLI; no duplicate Rust core in the archive.
+install -m755 launch "$pkg/notai-files"
+if ldd "$pkg/notai-files-gtk" | grep -qi 'libpython\|not found';then echo "Unexpected native runtime dependency" >&2; exit 1;fi
+ldd "$pkg/notai-files-gtk" | grep -q 'libgtk-4.so.1'
 "$base/../scripts/rebuild-core.sh" "$core_source" "$pkg"
 python3 - "$pkg" "$actual" <<'PYEOF'
 import hashlib,json,pathlib,sys
@@ -37,11 +42,8 @@ p=pathlib.Path(sys.argv[1]);names=["abyss-provenance-core","libabyss_provenance_
 receipt={"core":"abyss-provenance-core","version":"0.2.0","source_revision":"c6d4df5071b1fce8d946e894e26c16bb3c1906d0","source_archive_sha256":sys.argv[2] or None,"abi":1,"mode":"source-rebuild-remapped","sha256":{n:hashlib.sha256((p/n).read_bytes()).hexdigest() for n in names}}
 (p/"PROVENANCE-CORE-RECEIPT.json").write_text(json.dumps(receipt,indent=2)+"\n")
 PYEOF
-# Self-contained package smoke, no installed state or registry.
-(
-  cd "$pkg"
-  env -u NOTAI_FILES_PROVENANCE_LIB -u NOTAI_FILES_PROVENANCE_CLI PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c 'from provenance_native import presentation; from pathlib import Path; import tempfile; t=tempfile.TemporaryDirectory(); p=Path(t.name)/"fixture.html"; p.write_text("<head><meta name=\"abyss:version\" content=\"1.2\"></head>"); assert presentation(p)["fields"]["version"]=="1.2"'
-)
+# No Python runtime, no installed state. The same executable handles CLI.
+[[ "$("$pkg/notai-files" --version)" == "$version" ]]
 archive="$out/notAI-Files-Fedora-$version-x86_64.tar.gz"
 tar --sort=name --mtime=@${SOURCE_DATE_EPOCH:-0} --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$archive" "notAI-Files-Fedora-$version"
 python3 -E "$base/../scripts/verify-fedora.py" "$archive" "$version"

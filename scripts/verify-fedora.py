@@ -3,7 +3,9 @@ from pathlib import PurePosixPath
 import hashlib,json,sys,tarfile,re
 version=sys.argv[2]
 root=f'notAI-Files-Fedora-{version}'
+native=tuple(map(int,version.split("."))) >= (0,5,0)
 expected={"launch","install-user.sh","notai-files.desktop","libabyss_provenance_core.so","provenance_native.py","abyss-provenance-core","PROVENANCE-CORE.md","artifact_presentation.py","notai-files-gtk","notai-files","PROVENANCE-CORE-RECEIPT.json","README.md","notai-files.svg"}
+if native:expected-={"artifact_presentation.py","provenance_native.py"}
 # Conservative owner paths and common high-entropy credentials. This is a bounded
 # release check, not a universal secrets detector.
 private=re.compile(rb'/home/[^/\0\r\n]{1,80}/(?:\.cargo|\.config|[A-Za-z0-9_.-]+)/|/abyss/[^/\0\r\n]{1,80}/|/srv/[^/\0\r\n]{1,80}/|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|sk-(?:proj-|svcacct-)[A-Za-z0-9_-]{20,}|(?<![0-9])[0-9]{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])')
@@ -29,9 +31,12 @@ with tarfile.open(sys.argv[1]) as t:
     pins={"abyss-provenance-core":"cabd9b7dc7b3760a93cb26ae91a4c6ae1fff33854e5c57cb04855f3f134844fe","libabyss_provenance_core.so":"182c97c89aec42611ed28888998eee6b264986fd340672a483de0a201917b310"}
     assert r["sha256"]==pins
     for name,digest in pins.items():assert hashlib.sha256(found[name][1]).hexdigest()==digest,name
-    for name in ("notai-files","abyss-provenance-core","libabyss_provenance_core.so"):
+    for name in (("notai-files-gtk" if native else "notai-files"),"abyss-provenance-core","libabyss_provenance_core.so"):
         mode,elf=found[name]
         # ELF 64-bit little endian, e_machine EM_X86_64.
         assert mode&0o111 and elf[:6]==b'\x7fELF\x02\x01' and elf[18:20]==b'\x3e\x00',name
-    for name in ("launch","notai-files-gtk","install-user.sh"):assert found[name][0]&0o111,name
-print(f'Fedora {version}: exact 13-file archive, x86_64 ELF and pinned provenance core verified')
+    for name in ("launch","notai-files-gtk","install-user.sh","notai-files"):assert found[name][0]&0o111,name
+    if native:
+        assert found["notai-files"][1]==found["launch"][1] and b"exec \"$base/notai-files-gtk\"" in found["launch"][1]
+        assert b"libpython" not in found["notai-files-gtk"][1].lower()
+print(f'Fedora {version}: exact {len(expected)}-file archive, x86_64 ELF and pinned provenance core verified')
