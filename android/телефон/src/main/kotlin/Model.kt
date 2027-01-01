@@ -112,7 +112,9 @@ fun String.breakable(): String {
 }
 
 /** The category is virtual: every entry still carries its actual parent directory. */
-data class Catalog(val files: List<Entry>, val limited: Boolean = false)
+/** Snapshot identity intentionally avoids walking up to 200k entries on Main for state/effect equality. */
+@Immutable
+class Catalog(val files: List<Entry>, val limited: Boolean = false)
 
 /** Merge two descending-mtime catalogues. Physical entries take precedence on identical paths,
  * including when their timestamps differ. Equal timestamps preserve the existing stable order.
@@ -129,6 +131,11 @@ fun mergeCatalog(physical: List<Entry>, indexed: List<Entry>, limit: Int = Int.M
     }
     return result
 }
+private val codeExtensions = setOf("rs","kt","kts","java","py","c","cpp","h","hpp","cs","go","zig","lua","rb","php","js","jsx","ts","tsx","sh","bash","fish","ps1","sql","html","css","scss","json","toml","yaml","yml","xml","asm","wasm","ipynb")
+private val booksExtensions = setOf("epub","fb2","mobi","azw","azw3","djvu","pdf","cbz","cbr")
+private val tablesExtensions = setOf("csv","tsv","xls","xlsx","ods","parquet","feather")
+private val modelsExtensions = setOf("blend","obj","fbx","glb","gltf","stl","ply","dae","usd","usdz","3mf","step","stp","iges","igs","3ds")
+private val fontsExtensions = setOf("ttf","otf","woff","woff2","ttc")
 enum class Category(val title: String, val kind: Int) {
     Documents("Документы", Kind.DOCUMENT), Images("Изображения", Kind.IMAGE),
     Video("Видео", Kind.VIDEO), Music("Музыка", Kind.AUDIO),
@@ -154,11 +161,11 @@ enum class Category(val title: String, val kind: Int) {
         if (this == Apps) return e.kind == Kind.APP
         val ext = e.ext.lowercase(Locale.ROOT)
         if (this == Html) return e.kind == Kind.WEB
-        if (this == Code) return ext in setOf("rs","kt","kts","java","py","c","cpp","h","hpp","cs","go","zig","lua","rb","php","js","jsx","ts","tsx","sh","bash","fish","ps1","sql","html","css","scss","json","toml","yaml","yml","xml","asm","wasm","ipynb")
-        if (this == Books) return ext in setOf("epub","fb2","mobi","azw","azw3","djvu","pdf","cbz","cbr")
-        if (this == Tables) return ext in setOf("csv","tsv","xls","xlsx","ods","parquet","feather")
-        if (this == Models) return ext in setOf("blend","obj","fbx","glb","gltf","stl","ply","dae","usd","usdz","3mf","step","stp","iges","igs","3ds")
-        if (this == Fonts) return ext in setOf("ttf","otf","woff","woff2","ttc")
+        if (this == Code) return ext in codeExtensions
+        if (this == Books) return ext in booksExtensions
+        if (this == Tables) return ext in tablesExtensions
+        if (this == Models) return ext in modelsExtensions
+        if (this == Fonts) return ext in fontsExtensions
         val components = e.parent.lowercase(Locale.ROOT).split('/')
         val name = e.name.lowercase(Locale.ROOT)
         return when (this) {

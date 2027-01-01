@@ -27,6 +27,7 @@ class Shelf(val addr: String, val name: String) {
     var free by mutableStateOf(0L)
     var error by mutableStateOf<String?>(null)
     var refreshing by mutableStateOf(false)
+    var autoTiles by mutableStateOf(false)
     /** Что появилось, пока папка была на экране: такие строки на миг подсвечиваются. */
     val fresh = mutableStateMapOf<String, Unit>()
     val scroll = LazyGridState()
@@ -106,11 +107,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun collectionEntries(c: Category): List<Entry>? = filterCollection(c, if(c==Category.Recent) quickRecent?:catalog else catalog,query,favorites,sort)
     companion object {
         fun filterCollection(c:Category,source:Catalog?,query:String?,favorites:Set<String>,sort:Sort):List<Entry>? {
-            source ?: return null
-            val q=query.orEmpty().trim().lowercase()
-            val l=source.files.asSequence().filter { c.includes(it,favorites) && (q.isEmpty() || it.name.lowercase().contains(q)) }
-            val selected=if(c==Category.Recent) l.take(500).toList() else l.toList()
-            return if(sort==Sort.Time) selected else selected.arranged(sort)
+            return collectionSelection(c,source,query,favorites,sort)
         }
     }
     fun favoriteSelected() {
@@ -144,14 +141,18 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var query by mutableStateOf<String?>(null); private set
     var hits by mutableStateOf<List<Entry>?>(null); private set
     private var searchJob: Job? = null
-    private data class Cached(val listing:Listing,val sort:Sort)
+    private data class Cached(val listing:Listing,val sort:Sort,val autoTiles:Boolean)
     private val ahead = object : LinkedHashMap<String, Cached>(48, .75f, true) { override fun removeEldestEntry(e: Map.Entry<String, Cached>) = size > 48 }
     private suspend fun prepared(addr:String):Cached {
         val l=LocalFiles.list(addr)
         while(true) {
             val order=sort
-            val sorted=withContext(Dispatchers.Default) { l.copy(entries=l.entries.arranged(order)) }
-            if(order==sort)return Cached(sorted,order)
+            val ready=withContext(Dispatchers.Default) {
+                val entries=l.entries
+                val autoTiles=entries.size>3 && entries.count { it.kind == Kind.IMAGE || it.kind == Kind.VIDEO } * 10 >= entries.size * 6
+                Cached(l.copy(entries=entries.arranged(order)),order,autoTiles)
+            }
+            if(order==sort)return ready
         }
     }
 
@@ -172,7 +173,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun open(addr: String, name: String, origin: Float = .5f) {
         if (here?.addr == addr) return
         category = null
-        path += Shelf(addr, name).also { s -> s.origin = origin; ahead[addr]?.takeIf { it.sort==sort }?.let { show(s, it.listing) } }
+        path += Shelf(addr, name).also { s -> s.origin = origin; ahead[addr]?.takeIf { it.sort==sort }?.let { show(s, it) } }
         closeSearch()
     }
     /** Открыть место целиком, со всеми папками над ним: например, найденное поиском. */
@@ -186,7 +187,9 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun up() { if (canUp) path.removeAt(path.lastIndex) }
     fun upTo(s: Shelf) { while (path.last() !== s) path.removeAt(path.lastIndex) }
 
-    private fun show(s: Shelf, l: Listing) {
+    private fun show(s: Shelf, cached: Cached) {
+        val l=cached.listing
+        s.autoTiles=cached.autoTiles
         val old = s.entries
         s.entries = l.entries; s.free = l.free; s.error = null
         if (old != null && old !== l.entries && old != l.entries) {
@@ -207,7 +210,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
         try {
             LocalFiles.watch(s.addr).collectLatest {
                 val l = prepared(s.addr)
-                show(s,l.listing); if(l.listing.entries.size<=20_000) ahead[s.addr] = l
+                show(s,l); if(l.listing.entries.size<=20_000) ahead[s.addr] = l
             }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             s.error = human(e); s.entries = null
@@ -246,7 +249,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
         val job=attempt {
             try {
                 val l=prepared(s.addr)
-                if(here===s){show(s,l.listing);ahead[s.addr]=l}
+                if(here===s){show(s,l);ahead[s.addr]=l}
             } finally { s.refreshing=false;folderRefreshes.remove(s) }
         }
         folderRefreshes[s]=job
@@ -255,7 +258,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var tiled = mutableStateMapOf<String, Boolean>()
     fun tiles(s: Shelf): Boolean = tiled[s.addr] ?: run {
         if (prefs.contains("g:${s.addr}")) prefs.getBoolean("g:${s.addr}", false)
-        else s.entries?.let { l -> l.size > 3 && l.count { it.kind == Kind.IMAGE || it.kind == Kind.VIDEO } * 10 >= l.size * 6 } ?: false
+        else s.autoTiles
     }
     fun toggleTiles(s: Shelf) { val v = !tiles(s); tiled[s.addr] = v; prefs.edit { putBoolean("g:${s.addr}", v) } }
 

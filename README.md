@@ -4,8 +4,8 @@
 
 | Платформа | Preview | Возможности |
 |---|---|---|
-| Android 14+ / ARM64 | 0.8.1 | Категории, недавние, файловые операции, просмотрщики, иконки артефактов, локальный зашифрованный сейф |
-| Fedora x86_64 / GTK4 | 0.3.0 | Локальная навигация и индекс, файловые операции, метаданные и проверка происхождения |
+| Android 14+ / ARM64 | 0.8.2 | Категории, недавние, файловые операции, просмотрщики, иконки артефактов, локальный зашифрованный сейф |
+| Fedora x86_64 / GTK4 | 0.4.0 | Локальная навигация и индекс, файловые операции, метаданные и проверка происхождения |
 
 [Android](android/README.md) · [Fedora](fedora/README.md) · [Патчноуты и выпуск](RELEASES.md)
 
@@ -34,11 +34,11 @@ export PROVENANCE_CORE_ARCHIVE=/path/to/abyss-provenance-core-0.2.0-fedora-x86_6
 Проверка уже существующего артефакта без подписи/сборки:
 
 ```sh
-./scripts/verify-release.sh android dist/notAI-Files-0.8.1-arm64.apk
-./scripts/verify-release.sh fedora dist/notAI-Files-Fedora-0.3.0-x86_64.tar.gz
+./scripts/verify-release.sh android dist/notAI-Files-0.8.2-arm64.apk
+./scripts/verify-release.sh fedora dist/notAI-Files-Fedora-0.4.0-x86_64.tar.gz
 ```
 
-Fedora 0.3 использует точный ABI1 из provenance-core 0.2.0; SHA-256 входного архива
+Fedora использует точный ABI1 из provenance-core 0.2.0; SHA-256 входного архива
 `18d1c069784deac49107bbe5f0f2c9687b00bcf7f77240f73cba5d72422fd0a8`.
 Исходная ревизия `c6d4df5071b1fce8d946e894e26c16bb3c1906d0`, Cargo.lock входит в тот архив.
 Сборка ядра возможна из этого исходного среза (`cargo build --release --locked`);

@@ -29,6 +29,7 @@ private val thumbs=object:LruCache<String,Bitmap>(24*1024*1024){
 }
 private val decoder=Semaphore(3)
 private val mediaDecoder=Semaphore(1)
+private val previewWriter=Semaphore(1)
 private val absent=LruCache<String,Boolean>(512)
 
 /** Private, disposable cache. File version is part of the key; no full-size images are stored. */
@@ -125,7 +126,7 @@ fun LocalThumbnail(addr:String,e:Entry,modifier:Modifier,ready:()->Unit){
             }
             value=key to result.first
             // The first visible frame does not wait for compression or cache maintenance.
-            if(result.second&&result.first!=null)withContext(Dispatchers.IO){PreviewDisk.put(c,key,result.first!!,e.kind==Kind.APP||e.kind==Kind.PDF)}
+            if(result.second&&result.first!=null)withContext(Dispatchers.IO){previewWriter.withPermit{PreviewDisk.put(c,key,result.first!!,e.kind==Kind.APP||e.kind==Kind.PDF)}}
         }
     }
     val bitmap=loaded?.takeIf{it.first==key}?.second

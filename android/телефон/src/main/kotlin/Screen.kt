@@ -69,9 +69,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 val Edge = 20.dp
-class Item(val addr: String, val e: Entry)
 /** Что открыто и на чём остановились: переживает замок. */
 class Viewing(val items: List<Item>, var start: Int, var at: Long = 0)
 /** Где на экране стоит миниатюра: из этого места раскрывается просмотр и туда же возвращается. */
@@ -437,23 +438,23 @@ private fun HomeTabs(b: Browser) {
 private fun CollectionScreen(b: Browser, cat: Category, open: (Item, List<Item>, Float) -> Unit, onVaultOpen:(()->Unit)?) {
     val t = LocalTones.current
     val catalog = if(cat == Category.Recent) b.quickRecent ?: b.catalog else b.catalog; val q = b.query; val favorites = b.favorites; val sort = b.sort
-    val entriesState = produceState<List<Entry>?>(null,catalog,q,cat,favorites,sort) {
-        val next=withContext(Dispatchers.Default) { Browser.filterCollection(cat,catalog,q,favorites,sort) }
-        value=next
-    }
-    val entries=entriesState.value
-    val all = remember(entries) { entries.orEmpty().map { Item("${it.parent}/${it.name}", it) } }
     val recent = cat == Category.Recent
+    val prepared by produceState<ListPresentation?>(null,catalog,q,cat,favorites,sort) {
+        value=withContext(Dispatchers.Default) {
+            val ctx=currentCoroutineContext()
+            val check={ctx.ensureActive()}
+            val entries=collectionSelection(cat,catalog,q,favorites,sort,check)
+            presentEntries(entries,null,true,recent&&sort==Sort.Time,sort,check)
+        }
+    }
+    val all=prepared?.all.orEmpty()
+    val count=prepared?.all?.size
     val grid=b.collectionTiles(cat)
     val collectionScroll=rememberLazyGridState()
     var previousSort by rememberSaveable(cat){mutableStateOf(sort.name)}
     LaunchedEffect(sort){if(previousSort!=sort.name){collectionScroll.scrollToItem(0);previousSort=sort.name}}
-    val dayGroups = recent && sort==Sort.Time
-    val groups = remember(all, dayGroups,sort) {
-        when { dayGroups -> all.groupBy { dayGroup(it.e.mtime) }
-            sort==Sort.Type -> all.groupBy { kindGroup(it.e.kind) }
-            else -> mapOf("" to all) }
-    }
+    val dayGroups=prepared?.dayGroups ?: (recent&&sort==Sort.Time)
+    val groups=prepared?.groups.orEmpty()
     var folded by rememberSaveable(cat) { mutableStateOf(arrayListOf<String>()) }
     val haptic = LocalHapticFeedback.current
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -462,9 +463,9 @@ private fun CollectionScreen(b: Browser, cat: Category, open: (Item, List<Item>,
                 if(!recent) Box(Modifier.padding(end=7.dp).size(36.dp).clip(CircleShape).clickable{b.overview()},Alignment.Center){Icon(Icons.back,"К обзору",Modifier.size(23.dp),tint=t.soft)}
                 Text(cat.title,Modifier.weight(1f),fontSize=30.sp,lineHeight=36.sp,fontWeight=FontWeight.SemiBold)
             }
-            Text(when { entries == null -> b.catalogError ?: "Собираю файлы…"
-                entries.isEmpty() -> if (b.catalogUpdating) "Уточняю состав…" else if (cat == Category.Favorites) "Удержите файл и нажмите звезду" else "Пока здесь пусто"
-                else -> plural(entries.size,"файл","файла","файлов")+if(recent&&entries.size==500)" · последние 500" else ""
+            Text(when { count == null -> b.catalogError ?: "Собираю файлы…"
+                count == 0 -> if (b.catalogUpdating) "Уточняю состав…" else if (cat == Category.Favorites) "Удержите файл и нажмите звезду" else "Пока здесь пусто"
+                else -> plural(count,"файл","файла","файлов")+if(recent&&count==500)" · последние 500" else ""
             }+if(catalog?.limited==true)" · неполный индекс" else if(b.catalogUpdating&&catalog!=null)" · уточняю" else "",color=t.soft,fontSize=14.sp)
             SortSwitch(b,Modifier.padding(top=12.dp))
         }
@@ -504,8 +505,20 @@ private fun Folder(b: Browser, s: Shelf, open: (Item, List<Item>, Float) -> Unit
     val t = LocalTones.current
     val found = if ((b.here === s || s === b.everywhere) && b.query != null) b.hits else null
     val hidden = b.hidden
-    val items = remember(found, s.entries, hidden) { found?.map { Item("${it.parent}/${it.name}", it) } ?: s.entries?.filter { hidden || !it.hidden }?.map { Item("${s.addr}/${it.name}", it) } }
-    val groups=remember(items,b.sort){if(b.sort==Sort.Type)items.orEmpty().groupBy{kindGroup(it.e.kind)}else mapOf("" to items.orEmpty())}
+    val source=found ?: s.entries
+    val folderAddress=if(found!=null)null else s.addr
+    val sort=b.sort
+    val prepared by produceState<ListPresentation?>(null,ListIdentity(source),folderAddress,hidden,sort) {
+        value=withContext(Dispatchers.Default) {
+            val ctx=currentCoroutineContext()
+            presentEntries(source,folderAddress,found!=null||hidden,false,sort) { ctx.ensureActive() }
+        }
+    }
+    // A delayed search/folder result can never masquerade as the other view.
+    // Null source means loading or an error, not a stale previous folder.
+    val shown=prepared?.takeIf { source!=null && it.folderAddress==folderAddress }
+    val items=shown?.all
+    val groups=shown?.groups.orEmpty()
     val tiles = found == null && b.tiles(s)
     val haptic = LocalHapticFeedback.current
     val tall = LocalWindowInfo.current.containerSize.height.toFloat()
@@ -515,7 +528,7 @@ private fun Folder(b: Browser, s: Shelf, open: (Item, List<Item>, Float) -> Unit
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Trail(b, s)
-        Head(s,items?.map{it.e},found!=null,Edge)
+        Head(s,items?.size,shown?.folders?:0,found!=null,Edge)
         SortSwitch(b,Modifier.padding(horizontal=Edge).padding(bottom=8.dp))
         PullRefreshPane(Modifier.fillMaxSize(), enabled=found==null && b.here===s && b.query==null && b.chosen.isEmpty() && b.incoming.isEmpty() && b.carrying.isEmpty(),
             atTop={ !state.canScrollBackward },refresh={ b.refreshFolder(s).join() },deepAction=onVaultOpen) {
@@ -600,16 +613,16 @@ private fun Trail(b: Browser, s: Shelf) {
 }
 
 @Composable
-private fun Head(s: Shelf, l: List<Entry>?, found: Boolean, edge: androidx.compose.ui.unit.Dp) {
+private fun Head(s: Shelf, count: Int?, directories: Int, found: Boolean, edge: androidx.compose.ui.unit.Dp) {
     val t = LocalTones.current
     Column(Modifier.padding(horizontal = edge).padding(top = 2.dp, bottom = 14.dp)) {
         Text(if (found) "Найдено" else s.name, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
         val text = when {
-            s.error != null && l == null -> s.error!!
-            l == null -> "Открываю"
-            l.isEmpty() -> if (found) "Ничего с таким именем" else "Здесь пусто"
+            s.error != null && count == null -> s.error!!
+            count == null -> "Открываю"
+            count == 0 -> if (found) "Ничего с таким именем" else "Здесь пусто"
             else -> {
-                val d = l.count { it.isFolder }; val f = l.size - d
+                val d = directories; val f = count - d
                 listOfNotNull(if (d > 0) plural(d, "папка", "папки", "папок") else null, if (f > 0) plural(f, "файл", "файла", "файлов") else null,
                     if (!found && s.free > 0) "свободно ${size(s.free)}" else null).joinToString(" · ")
             }
