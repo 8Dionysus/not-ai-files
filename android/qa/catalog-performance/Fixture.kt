@@ -36,6 +36,7 @@ private fun testProjection() {
     val folder=listOf(Entry("A",Kind.FOLDER,parent="ignored"),Entry(".hidden",Kind.TEXT,parent="ignored"),Entry("B.apk",Kind.APP,parent="ignored"))
     val view=presentEntries(folder,"storage/folder",false,false,Sort.Type)!!
     check(view.all.map{it.addr}==listOf("storage/folder/A","storage/folder/B.apk") && view.folders==1)
+    val address=view.all.first().addr;check(address===view.all.first().addr)
     check(view.groups.keys.toList()==listOf("Папки","APK"))
     check(presentEntries(folder,"storage/folder",true,false,Sort.Name)!!.all.size==3)
     check(presentEntries(null,"storage/new",false,false,Sort.Time)==null)

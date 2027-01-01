@@ -2,8 +2,17 @@ package work.maister.polka.local
 
 import androidx.compose.runtime.Immutable
 
+/** Keep address values stable, but materialise their strings only for rows
+ * where the lazy UI actually asks for a key/action. A large catalogue need
+ * not allocate hundreds of thousands of unused path strings. */
 @Immutable
-class Item(val addr: String, val e: Entry)
+class Item private constructor(@Volatile private var address: String?, val e: Entry, private val folderAddress: String?) {
+    constructor(addr: String, e: Entry) : this(addr,e,null)
+    val addr: String get() = address ?: "${folderAddress ?: e.parent}/${e.name}".also { address=it }
+    companion object {
+        fun listed(e: Entry, folderAddress: String?) = Item(null,e,folderAddress)
+    }
+}
 
 /** Key by immutable snapshot identity rather than an O(n) List.equals on Main. */
 class ListIdentity(private val source: List<Entry>?) {
@@ -49,7 +58,7 @@ fun presentEntries(entries: List<Entry>?, folderAddress: String?, includeHidden:
     for ((index, e) in entries.withIndex()) {
         if (index and 255 == 0) checkCancelled()
         if (!includeHidden && e.hidden) continue
-        val item = Item("${folderAddress ?: e.parent}/${e.name}", e)
+        val item = Item.listed(e,folderAddress)
         all.add(item)
         if (e.isFolder) folders++
         if (grouped != null) {
